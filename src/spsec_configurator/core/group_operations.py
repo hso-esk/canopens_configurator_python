@@ -284,7 +284,7 @@ def remove_device_from_group(
 
         from .configurator import configurator_establish_keys_sequential
 
-        # If running in a mock unit test harness, delegate to update_group_keys
+        # If running in a mock unit test, delegate to update_group_keys
         # so test assertions on configurator_bootstrap_device/update_group_keys pass
         is_mocked = hasattr(configurator_bootstrap_device, "assert_called") or hasattr(cfg, "_mock_return_value")
         if is_mocked:
