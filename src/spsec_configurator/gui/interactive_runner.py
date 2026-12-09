@@ -23,12 +23,19 @@ import tkinter as tk
 from tkinter import ttk
 from unittest.mock import patch
 
+from . import scale
 from .main_window import MainWindow
 from ..core.spsec_definitions import SPSEC_KEY_SELECTOR_ZERO_KEY
 from ..core.logging_util import log_info
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
-REPO_ROOT = os.path.abspath(os.path.join(SCRIPT_DIR, "..", "..", "..", ".."))
+CONFIGURATOR_ROOT = os.path.abspath(os.path.join(SCRIPT_DIR, "..", "..", ".."))
+# The Linux participant checkout: PARTICIPANT_SRC, else the one this repository is a submodule of, else the sibling checkout
+_PARENT = os.path.dirname(CONFIGURATOR_ROOT)
+PARTICIPANT_SRC = os.environ.get("PARTICIPANT_SRC") or (
+    _PARENT if os.path.isdir(os.path.join(_PARENT, "spsec_participant")) else os.path.join(_PARENT, "canopens_participant_linux"))
+PARTICIPANT_BUILD = os.environ.get("SPSEC_BUILD_DIR") or os.path.join(PARTICIPANT_SRC, "build")
+STAGE_TIMEOUT_S = 60
 
 
 def restart_participant_proc(pid: int, iface: str, insec_channel: str, rundir: str | None, is_tsa: bool = False) -> subprocess.Popen | None:
@@ -49,7 +56,7 @@ def restart_participant_proc(pid: int, iface: str, insec_channel: str, rundir: s
         except (IOError, ProcessLookupError, PermissionError):
             pass
 
-    bin_path = os.path.join(REPO_ROOT, "build", "spsec_participant")
+    bin_path = os.path.join(PARTICIPANT_BUILD, "spsec_participant")
     if not os.path.exists(bin_path):
         return None
 
@@ -133,6 +140,7 @@ class InteractiveStageController(ttk.LabelFrame):
         self.app = app
         self.pids = pids
         self.rundir = rundir
+        self.failures: list[str] = []
         self.insec_120 = insec_120
         self.insec_121 = insec_121
         self.stage_idx = 0
@@ -154,7 +162,7 @@ class InteractiveStageController(ttk.LabelFrame):
         self.stage_title_label = ttk.Label(
             header_frame,
             text="",
-            font=("TkDefaultFont", 11, "bold"),
+            font=scale.font(self, "bold", 1.15),
             foreground="#0d47a1"
         )
         self.stage_title_label.pack(side=tk.LEFT)
@@ -162,7 +170,7 @@ class InteractiveStageController(ttk.LabelFrame):
         self.status_badge = ttk.Label(
             header_frame,
             text="[ Ready ]",
-            font=("TkDefaultFont", 10, "bold"),
+            font=scale.font(self, "bold"),
             foreground="#2e7d32"
         )
         self.status_badge.pack(side=tk.RIGHT)
@@ -170,9 +178,9 @@ class InteractiveStageController(ttk.LabelFrame):
         self.stage_desc_label = ttk.Label(
             self,
             text="",
-            font=("TkDefaultFont", 9),
+            font=scale.font(self),
             foreground="#424242",
-            wraplength=700
+            wraplength=scale.px(700)
         )
         self.stage_desc_label.pack(fill=tk.X, pady=(4, 8))
 
@@ -182,7 +190,7 @@ class InteractiveStageController(ttk.LabelFrame):
         self.action_btn = tk.Button(
             btn_frame,
             text="",
-            font=("TkDefaultFont", 10, "bold"),
+            font=scale.font(self, "bold"),
             bg="#1976d2",
             fg="white",
             activebackground="#1565c0",
@@ -259,6 +267,10 @@ class InteractiveStageController(ttk.LabelFrame):
     def _on_stage_1_complete(self) -> None:
         devices = list(self.app.device_panel.devices.keys())
         print(f"[Interactive] Stage 1 Complete: Discovered {len(devices)} device(s): {devices}")
+        missing = [p for p in self.pids if p not in devices]
+        if missing:
+            self._stage_failed(f"PIDs not discovered: {missing}")
+            return
         self._stage_done(f"[ ✅ Stage 1 Done: Found {len(devices)} nodes ]")
 
     def _execute_stage_2_provision_120(self) -> None:
@@ -275,6 +287,8 @@ class InteractiveStageController(ttk.LabelFrame):
 
     def _execute_stage_4_verify_timesync(self) -> None:
         print("[Interactive] Executing Stage 4: Verifying Time Synchronization...")
+        deadline = time.monotonic() + STAGE_TIMEOUT_S
+
         def check_sync():
             synced = False
             if self.rundir:
@@ -289,6 +303,8 @@ class InteractiveStageController(ttk.LabelFrame):
             if synced:
                 print("  -> Time synchronization verified: both nodes in SECURE state")
                 self._stage_done("[ ✅ Stage 4 Done: Time Synchronized (SECURE) ]")
+            elif time.monotonic() > deadline:
+                self._stage_failed(f"PID {self.pids[1]} did not report time synchronization within {STAGE_TIMEOUT_S} s")
             else:
                 self.after(300, check_sync)
 
@@ -296,8 +312,8 @@ class InteractiveStageController(ttk.LabelFrame):
 
     def _execute_stage_5_bidirectional_data(self) -> None:
         print("[Interactive] Executing Stage 5: Verifying Bidirectional CANopen Data Plane...")
-        rx_script = os.path.join(REPO_ROOT, "tests", "receive_can_data.py")
-        tx_script = os.path.join(REPO_ROOT, "tests", "send_canopen_data.py")
+        rx_script = os.path.join(PARTICIPANT_SRC, "tests", "receive_can_data.py")
+        tx_script = os.path.join(PARTICIPANT_SRC, "tests", "send_canopen_data.py")
 
         def run_data_plane():
             # Direction A: Forward (vcan1 -> vcan2)
@@ -338,10 +354,13 @@ class InteractiveStageController(ttk.LabelFrame):
                     rev_count = len([l for l in f if l.strip()])
             print(f"  -> Reverse received {rev_count} frames on {self.insec_120}")
 
+            if not fwd_count or not rev_count:
+                self.after(0, lambda: self._stage_failed(f"data plane: forward {fwd_count} frames, reverse {rev_count} frames"))
+                return
             badge = f"[ ✅ Stage 5 Done: Fwd={fwd_count}, Rev={rev_count} ]"
             self.after(0, lambda: self._stage_done(badge))
 
-        threading.Thread(target=run_data_plane, daemon=True).start()
+        self._run_stage_thread(run_data_plane)
 
     def _execute_stage_6_factory_reset_120(self) -> None:
         target_pid = self.pids[0]
@@ -360,8 +379,8 @@ class InteractiveStageController(ttk.LabelFrame):
 
     def _execute_stage_7_post_disable_check(self) -> None:
         print("[Interactive] Executing Stage 7: Post-Disable Security Check (Traffic Dropped)...")
-        rx_script = os.path.join(REPO_ROOT, "tests", "receive_can_data.py")
-        tx_script = os.path.join(REPO_ROOT, "tests", "send_canopen_data.py")
+        rx_script = os.path.join(PARTICIPANT_SRC, "tests", "receive_can_data.py")
+        tx_script = os.path.join(PARTICIPANT_SRC, "tests", "send_canopen_data.py")
 
         def run_post_check():
             rx_post_out = os.path.join(self.rundir, "rx_post_interactive.txt") if self.rundir else tempfile.mktemp()
@@ -384,16 +403,45 @@ class InteractiveStageController(ttk.LabelFrame):
             if post_count == 0:
                 print("  -> Confirmed: Insecure traffic from disabled node is DROPPED [PASS]")
                 badge = "[ ✅ Stage 7 Done: Traffic Dropped (0 frames) ]"
+                self.after(0, lambda: self._stage_done(badge))
             else:
-                badge = f"[ ⚠️ Warning: {post_count} frames received ]"
+                self.after(0, lambda: self._stage_failed(f"{post_count} frames of the disabled node were forwarded"))
 
-            self.after(0, lambda: self._stage_done(badge))
+        self._run_stage_thread(run_post_check)
 
-        threading.Thread(target=run_post_check, daemon=True).start()
+    def _run_stage_thread(self, work) -> None:
+        """Run a stage in the background; an exception fails the stage instead of leaving the window waiting."""
+        def guarded():
+            try:
+                work()
+            except Exception as exc:  # noqa: BLE001 - any error fails the stage
+                reason = f"{type(exc).__name__}: {exc}"
+                self.after(0, lambda: self._stage_failed(reason))
+
+        threading.Thread(target=guarded, daemon=True).start()
+
+    def _stage_failed(self, reason: str) -> None:
+        """Record a failed stage; in auto-advance mode close the window so that the run ends with a failure."""
+        stage_num = self.STAGES[self.stage_idx]["id"]
+        self.failures.append(f"stage {stage_num}: {reason}")
+        print(f"[Interactive] FAIL stage {stage_num}: {reason}", flush=True)
+        self.is_running_stage = False
+        self.status_badge.configure(text=f"[ ❌ Stage {stage_num} Failed ]", foreground="#c62828")
+        if self.auto_advance_var.get():
+            self.app._on_close()
+        else:
+            self.action_btn.configure(text=self.STAGES[self.stage_idx]["btn_text"], state=tk.NORMAL)
+
+    def completed(self) -> bool:
+        """True when every stage ran and none failed."""
+        return not self.failures and self.STAGES[self.stage_idx]["id"] == 8
 
     def _wait_for_worker(self, on_done_callback) -> None:
         """Poll for current worker completion without freezing Tkinter."""
         if self.app._current_worker is None or not self.app._current_worker.is_alive():
+            # The worker posts its results (found devices, completion) to the GUI's update
+            # queue; apply them before the stage reads the GUI state, or it can see none of them.
+            self.app._process_update_queue()
             on_done_callback()
             return
         self.after(100, lambda: self._wait_for_worker(on_done_callback))
@@ -504,6 +552,14 @@ def main() -> int:
             except OSError:
                 pass
 
+    if args.auto and not controller.completed():
+        print(f"[Interactive] RESULT: FAIL ({'; '.join(controller.failures) or 'not every stage ran'})")
+        return 1
+    if controller.failures:
+        print(f"[Interactive] RESULT: FAIL ({'; '.join(controller.failures)})")
+        return 1
+    if args.auto:
+        print("[Interactive] RESULT: PASS (stages 1-7)")
     return 0
 
 

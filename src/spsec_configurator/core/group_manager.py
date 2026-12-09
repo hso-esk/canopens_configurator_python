@@ -217,6 +217,15 @@ class GroupManager:
             log_info("group_manager", "Loaded configuration: %d groups, %d devices", len(self.groups), len(self.devices))
         except Exception as e:
             log_error("group_manager", "Failed to load configuration: %s", e)
+            # The next save overwrites the file with the empty state: keep a copy of the unreadable one.
+            try:
+                import shutil
+                corrupt = self.config_file.with_name(self.config_file.name + ".corrupt")
+                shutil.copy2(self.config_file, corrupt)
+                os.chmod(corrupt, 0o600)
+                log_error("group_manager", "Unreadable configuration kept as %s", str(corrupt))
+            except Exception as ce:
+                log_error("group_manager", "Could not keep a copy of the unreadable configuration: %s", ce)
             self.groups = {}
             self.devices = {}
 

@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import time
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Optional
 import hmac
 
@@ -23,6 +23,8 @@ from .spsec_definitions import (
     SALT_LEN,
     REQUIRED_NONCE_LEN,
     SPSEC_MSGTYPE_APP_DATA,
+    SPSEC_CPMT_AUTH,
+    SPSEC_ADDRESS_DESTINATION_BIT,
     SPSEC_MSGTYPE_SERVER_HELLO,
     SPSEC_MSGTYPE_SERVER_FINISHED,
     SPSEC_MSGTYPE_SERVER_READ_INITIATE,
@@ -51,6 +53,13 @@ from .spsec_definitions import (
     SPSEC_KEY_SELECTOR_SEED_KEY,
     SPSEC_REG_MANUFACTURER_RESET,
     SPSEC_MANUFACTURER_RESET_MAGIC,
+    SPSEC_CAN_DATA_BITRATES,
+    SPSEC_CAN_NOMINAL_BITRATES,
+    SPSEC_REG_CAN_FD_BIT_RATE,
+    SPSEC_REG_DEVICE_RESET,
+    SPSEC_DEVICE_RESET_MAGIC,
+    SPSEC_REG_RESET_UNCOMMISSIONED,
+    SPSEC_RESET_UNCOMMISSIONED_MAGIC,
     SESSION_TIMEOUT_S,
     SPSEC_REG_SYNC_ROLE_ACTIVATION,
 )
@@ -91,12 +100,55 @@ from .configurator_channel import (
     set_session_terminate_request_address,
     configurator_channel_send_session_terminate_request,
 )
-from .crypto import CryptoHandler, CryptoAlgorithm, crypto_algorithm_from_string, crypto_algorithm_name, hkdf_sha256, crypto_handler_set_context, compute_tag_only
+from .crypto import CryptoHandler, CryptoAlgorithm, crypto_algorithm_from_string, crypto_algorithm_name, hkdf_sha256, crypto_get_nonce_len, crypto_handler_set_context, compute_tag_only
 from .crypto_helpers import spsec_encrypt_with_session, spsec_decrypt_with_session
-from .keys import CommunicationKeys, communication_keys_init, load_kv_hex_file, spseckey_new, spsecsalt_new
+from .keylog import KeyLog, keylog_open
+from .keys import (CommunicationKeys, communication_keys_init, key_id_for, load_kv_hex_file, spseckey_new,
+                   spsecsalt_new, is_encrypted_key_store, ENCRYPTED_KEY_STORE_MAGIC, ENCRYPTED_KEY_STORE_HINT)
 
-# Maximum plaintext payload bytes per segment in a single Write Segment request
-MAX_SEG_DATA = 32
+# Largest register data per Read/Write Segment: 64-byte CAN FD frame minus the 8-byte tag
+# (SPsec302 v1.44 §6.2/§6.3).
+MAX_SEG_DATA = 56
+
+# Error codes in Server Read/Write Initiate and Write Segment responses (SPsec302 v1.42, "Error Codes");
+# read/write_register return SESSION_ERR_BASE - err.
+SESSION_ERR_BASE = -100
+SESSION_ERRORS = {
+    0x01: "write failure",
+    0x02: "register not found",
+    0x03: "client receive buffer too small",
+    0x04: "data length to write too large",
+    0x05: "data length to write too small",
+    0x06: "read access to this register not allowed",
+    0x07: "write access to this register not allowed",
+    0x08: "register not accessible with this key",
+    0x09: "register already set",
+    0x0A: "key set not complete",
+}
+
+
+def session_error_from_return(ret: int) -> Optional[int]:
+    """Participant error code carried in a register access return value."""
+    if ret <= SESSION_ERR_BASE and ret > SESSION_ERR_BASE - 256:
+        return SESSION_ERR_BASE - ret
+    return None
+
+
+def _session_error(reg: int, err: int) -> int:
+    log_error("configurator", "Register 0x%02X: participant reported error 0x%02X (%s)",
+              reg, err, SESSION_ERRORS.get(err, "manufacturer specific" if err >= 0x80 else "reserved"))
+    return SESSION_ERR_BASE - err
+
+
+_CANFD_LENGTHS = (0, 1, 2, 3, 4, 5, 6, 7, 8, 12, 16, 20, 24, 32, 48, 64)
+
+
+def _pad_canfd(data: bytes) -> bytes:
+    """Pad behind the tag with FFh up to a valid CAN FD length (SPsec302 §6.2.4)."""
+    for n in _CANFD_LENGTHS:
+        if n >= len(data):
+            return data + b"\xff" * (n - len(data))
+    return data
 
 @dataclass
 class Configurator:
@@ -111,10 +163,16 @@ class Configurator:
     last_tx_monotonic_ns: int
     last_rx_monotonic_ns: int
     algorithm: CryptoAlgorithm = CryptoAlgorithm.CRYPTO_ALGO_AES_GCM
+    keylog: Optional[KeyLog] = None
+    keylog_comm_done: set = field(default_factory=set)
+    keylog_comm_warned: bool = False
+    pending_rnd: Optional[bytes] = None   # random of our own Time Sync request while we wait for the answer
+    last_time_response: Optional[tuple] = None   # (tim, csalt) of the last Parameter Authentication Response seen
 
 
     
-def configurator_init(interface_name: str, keys_file: str, algorithm: Optional[CryptoAlgorithm] = None) -> Configurator:
+def configurator_init(interface_name: str, keys_file: Optional[str] = None, algorithm: Optional[CryptoAlgorithm] = None,
+                      keylog_file: Optional[str] = None) -> Configurator:
     
     # Determine algorithm: parameter > environment variable > default
     if algorithm is None:
@@ -128,31 +186,37 @@ def configurator_init(interface_name: str, keys_file: str, algorithm: Optional[C
     else:
         log_info("main_configurator", "Using AEAD algorithm %s", crypto_algorithm_name(algorithm))
     
+    # An encrypted key store would load nothing, and every session would then
+    # fail with a handshake error: say what to do instead.
+    if is_encrypted_key_store(keys_file):
+        raise ValueError(f"{keys_file} {ENCRYPTED_KEY_STORE_HINT}")
+
     log_info("main_configurator", "Try to start configurator on interface %s", interface_name)
     comm = SPsecCommChannel(channel=can_channel_init(interface_name))
     crypto = CryptoHandler(algorithm=algorithm)
     comm_keys = communication_keys_init()
 
-    # Load required keys/salts
-    def _load_key(name: str, idx: int) -> None:
-        data = load_kv_hex_file(keys_file, name)
-        if data is None or len(data) != KEY_LEN:
-            raise RuntimeError(f"Key {name} missing or invalid length")
-        comm_keys.spsec_keys[idx] = spseckey_new(idx, data)
+    # Load keys/salts if a keys file is provided
+    if keys_file and os.path.exists(keys_file):
+        def _load_key(name: str, idx: int) -> None:
+            data = load_kv_hex_file(keys_file, name)
+            if data is not None and len(data) == KEY_LEN:
+                # The Key ID written with it: one per key, not one per slot (REQ-CFG-006)
+                comm_keys.spsec_keys[idx] = spseckey_new(key_id_for(data), data)
 
-    def _load_salt(name: str, idx: int) -> None:
-        data = load_kv_hex_file(keys_file, name)
-        if data is None or len(data) < SALT_LEN:
-            raise RuntimeError(f"Salt {name} missing or too short (need {SALT_LEN} bytes, got {len(data) if data else 0})")
-        comm_keys.spsec_salt[idx] = spsecsalt_new(data[:SALT_LEN])
+        def _load_salt(name: str, idx: int) -> None:
+            data = load_kv_hex_file(keys_file, name)
+            if data is not None and len(data) >= SALT_LEN:
+                comm_keys.spsec_salt[idx] = spsecsalt_new(data[:SALT_LEN])
 
-    _load_key("provisioning_key", 1)
-    _load_salt("provisioning_salt", 1)
-    _load_key("integrator_key", 2)
-    _load_salt("integrator_salt", 2)
-    _load_key("seed_key", 3)
-    _load_salt("seed_salt", 3)
-
+        _load_key("provisioning_key", 1)
+        _load_salt("provisioning_salt", 1)
+        _load_key("integrator_key", 2)
+        _load_salt("integrator_salt", 2)
+        _load_key("seed_key", 3)
+        _load_salt("seed_salt", 3)
+    else:
+        log_debug("main_configurator", "Initialized with Zero Key only (no keys file loaded)")
     cfg = Configurator(
         channel=comm,
         crypto_handler=crypto,
@@ -165,12 +229,15 @@ def configurator_init(interface_name: str, keys_file: str, algorithm: Optional[C
         algorithm=algorithm,
         last_tx_monotonic_ns=0,
         last_rx_monotonic_ns=0,
+        keylog=keylog_open(keylog_file),
     )
     log_info("main_configurator", "Configurator initialized on interface %s. Starting configuration", interface_name)
     return cfg
 
 
 def configurator_destroy(cfg: Configurator) -> None:
+    if cfg.keylog is not None:
+        cfg.keylog.close()
     can_channel_destroy(cfg.channel.channel)
 
 
@@ -178,6 +245,8 @@ def configurator_receive(cfg: Configurator, timeout_ms: int) -> Optional[SPsecMe
     msg = can_channel_receive(cfg.channel.channel, timeout_ms)
     if msg:
         cfg.last_rx_monotonic_ns = time.time_ns()
+        if msg.msg_type == SPSEC_MSGTYPE_APP_DATA:
+            _keylog_comm_from_frame(cfg, msg.msg_content)
     return msg
 
 
@@ -233,7 +302,7 @@ def configurator_send_client_finished(cfg: Configurator, target_pid: int) -> int
     # Build nonce from session_cnt and salt
 
 
-    nonce = generate_nonce_from_session_cnt(cfg.session_cnt, cfg.session_auth_tag_data.spsec_salt)
+    nonce = generate_nonce_from_session_cnt(cfg.session_cnt, cfg.session_auth_tag_data.spsec_salt, crypto_get_nonce_len(cfg.algorithm))
     tag = compute_tag_only(bytes(cfg.session_key), nonce, assoc, AUTH_TAG_SIZE, cfg.algorithm)
     fin.auth_tag[:] = tag
 
@@ -263,8 +332,22 @@ def _clear_session(cfg: Configurator) -> None:
             for i in range(len(cfg.session_auth_tag_data.cli_auth_tag)):
                 cfg.session_auth_tag_data.cli_auth_tag[i] = 0
 
-def configurator_start_session(cfg: Configurator, target_pid: int, key_selector_value: int, timeout_seconds: float) -> int:
+# Names of the session keys in the log lines of configurator_start_session.
+_SESSION_KEY_NAMES = {
+    SPSEC_KEY_SELECTOR_ZERO_KEY: "Device Claim Token",
+    SPSEC_KEY_SELECTOR_PROVISIONING_KEY: "Provisioning Key",
+    SPSEC_KEY_SELECTOR_INTEGRATOR_KEY: "Integrator Key",
+    SPSEC_KEY_SELECTOR_SEED_KEY: "Seed Key",
+}
+
+
+def configurator_start_session(cfg: Configurator, target_pid: int, key_selector_value: int, timeout_seconds: float,
+                               quiet: bool = False) -> int:
+    """Handshake of a configuration session; 0 when it is open. -6: no Server Hello or no Server Finished within
+    timeout_seconds, logged with the likely reason (a participant refuses a session without an answer on the bus,
+    so a refusal and an absent participant look the same); quiet=True leaves that line out (a caller that polls)."""
     client_random = os.urandom(RANDOM_SIZE)
+    key_name = _SESSION_KEY_NAMES.get(key_selector_value, f"key selector {key_selector_value}")
     _initialize_session_auth_data(cfg, client_random, key_selector_value)
 
     hello = spsecclienthello_new(target_pid, key_selector_value, client_random)
@@ -283,23 +366,34 @@ def configurator_start_session(cfg: Configurator, target_pid: int, key_selector_
             continue
         if msg.msg_type != SPSEC_MSGTYPE_SERVER_HELLO:
             continue
-        srv_hello = msg.msg_content  # type: ignore
-        if srv_hello.participant_id != target_pid:
+        cand = msg.msg_content  # type: ignore
+        if cand.participant_id != target_pid:
             continue
+        srv_hello = cand
         break
     if srv_hello is None:
         _clear_session(cfg)
+        if not quiet:
+            log_error("configurator",
+                      "PID %d sent no Server Hello for a %s session within %.1f s: it is not on the bus (or not at "
+                      "this bit rate), or it refuses this key without an answer (a Provisioning Key session while an "
+                      "Integrator Key is installed, a Device Claim Token session while it is operating, a Seed Key "
+                      "session always, a key it does not have)", target_pid, key_name, timeout_seconds)
         return -6
     # Derive session key using HKDF with salt = client_random || server_random
     salt = bytes(client_random) + bytes(srv_hello.random)
     # find key index by selector
     key_idx = next((i for i, sel in enumerate(SPSEC_KEY_SELECTORS) if sel == key_selector_value), None)
     if key_idx is None:
+        _clear_session(cfg)
         return -1
     ret = _derive_session_key(cfg, salt, key_idx)
     if ret < 0:
+        _clear_session(cfg)
         return ret
     cfg.session_auth_tag_data.srv_random[:] = srv_hello.random
+    # Before Client Finished goes out, so that a live Wireshark finds the key for it.
+    _keylog_session(cfg)
 
     ret = configurator_send_client_finished(cfg, target_pid)
     if ret < 0:
@@ -318,16 +412,18 @@ def configurator_start_session(cfg: Configurator, target_pid: int, key_selector_
         if sf.participant_id != target_pid:
             continue
         cfg.session_cnt += 1
+        # SPsec302 v1.44 §6.1.4: ClientHello data (ks word || rnd) ||
+        # ServerHello data || ClientFinished data || ServerFinished CAN ID
         assoc = (
-            cfg.session_auth_tag_data.address.to_bytes(4, "little")
+            bytes(cfg.session_auth_tag_data.key_selector)
             + bytes(cfg.session_auth_tag_data.cli_random)
             + bytes(cfg.session_auth_tag_data.srv_random)
             + bytes(cfg.session_auth_tag_data.cli_auth_tag)
             + sf.address.to_bytes(4, "little")
         )
 
-        nonce = generate_nonce_from_session_cnt(cfg.session_cnt, cfg.session_auth_tag_data.spsec_salt)
-        ret = crypto_handler_set_context(cfg.crypto_handler, bytes(cfg.session_key), nonce, REQUIRED_NONCE_LEN, AUTH_TAG_SIZE, cfg.algorithm)
+        nonce = generate_nonce_from_session_cnt(cfg.session_cnt, cfg.session_auth_tag_data.spsec_salt, crypto_get_nonce_len(cfg.algorithm))
+        ret = crypto_handler_set_context(cfg.crypto_handler, bytes(cfg.session_key), nonce, len(nonce), AUTH_TAG_SIZE, cfg.algorithm)
         if ret < 0:
             return -1
         # compute tag via selected algorithm with AD-only data
@@ -338,13 +434,152 @@ def configurator_start_session(cfg: Configurator, target_pid: int, key_selector_
         cfg.in_session = True
         return 0
     _clear_session(cfg)
+    if not quiet:
+        log_error("configurator",
+                  "PID %d answered the Server Hello but sent no Server Finished for the %s session within %.1f s: it "
+                  "did not accept the Client Finished (the keys file holds another %s or salt than the participant)",
+                  target_pid, key_name, timeout_seconds, key_name)
     return -6
 
 
+def _keylog_session(cfg: Configurator) -> None:
+    """SPSEC_KEYLOGFILE: record the session for Wireshark. Called when the session key is
+    derived, before Client Finished is sent; a session whose Server Finished then fails
+    to verify is logged as well (its frames are on the bus)."""
+    log = getattr(cfg, "keylog", None)
+    auth = cfg.session_auth_tag_data
+    if log is None or auth.spsec_salt is None:
+        return
+    try:
+        log.write_session(bytes(auth.cli_random), bytes(auth.srv_random),
+                          bytes(cfg.session_key), bytes(auth.spsec_salt.salt))
+    except OSError as exc:
+        log_warning("main_configurator", "key log write failed: %s", exc)
+
+
+_PARAM_AUTH_RESPONSE_PRIO = 1
+KEYLOG_EPOCHS_BEHIND = 1   # frames just before the response may still use the previous epoch
+KEYLOG_EPOCHS_AHEAD = 6    # an epoch is 2**24 ticks of 0.1 ms (about 28 min): about 3 h
+
+
+def _verify_time_response(cfg, rnd: bytes, tim: bytes, csalt: bytes, tag: bytes, can_id: int) -> Optional[bool]:
+    """Check the tag of a Parameter Authentication Response to our own request (SPsec302 6.5.2): None when
+    there is no Seed Key to check with. Wireshark checks it again; this keeps a forged response out of the file."""
+    seed = cfg.comm_keys.spsec_keys[3]
+    if seed is None:
+        return None
+    salt = rnd + tim + csalt
+    key = hkdf_sha256(bytes(seed.key), salt, KEY_LEN)
+    aad = salt + (can_id & 0x1FFFFFFF).to_bytes(4, "little")
+    algos = [cfg.algorithm] + [a for a in CryptoAlgorithm if a != cfg.algorithm]
+    for algo in algos:
+        try:
+            expect = compute_tag_only(key, bytes(crypto_get_nonce_len(algo)), aad, AUTH_TAG_SIZE, algo)
+        except Exception:
+            continue
+        if hmac.compare_digest(bytes(expect), bytes(tag)):
+            return True
+    return False
+
+
+def _keylog_comm_from_frame(cfg: Configurator, ad) -> None:
+    """A Parameter Authentication Response seen on the bus carries the network's csalt and the
+    synchronized time (tim[8] || csalt[8] || tag[8], in the clear). It is remembered
+    (cfg.last_time_response) and, with a key log (SPSEC_KEYLOGFILE), written as SPSEC_TIME (csalt, time and
+    receive time: Wireshark with a Seed Key needs nothing else) and, with a Seed Key in the keys file, as
+    SPSEC_COMM lines for the epochs around now (Wireshark without a Seed Key). A response to our own request
+    is checked against the Seed Key first and dropped when the tag is wrong."""
+    try:
+        base_id, data = ad.address, bytes(ad.data)
+    except AttributeError:
+        return
+    arb = base_id.to_bytes(4, "little")
+    if (len(data) != 24 or ((base_id >> 26) & 7) != _PARAM_AUTH_RESPONSE_PRIO or arb[1] != SPSEC_CPMT_AUTH
+            or arb[2] != 0x23 or not (arb[0] & SPSEC_ADDRESS_DESTINATION_BIT)):
+        return
+    tim, csalt = int.from_bytes(data[:8], "little"), bytes(data[8:16])
+    rnd = getattr(cfg, "pending_rnd", None)
+    if rnd is not None and (arb[0] & 0x7F) == KEYLOG_TIME_REQUEST_PID:
+        ok = _verify_time_response(cfg, rnd, data[:8], data[8:16], data[16:24], base_id)
+        if ok is False:
+            log_warning("main_configurator", "Time Sync response to our request has a wrong tag (forged or another "
+                        "Seed Key): ignored")
+            return
+    cfg.last_time_response = (tim, csalt)
+    if cfg.keylog is None:
+        return
+    rx_ns = getattr(ad, "rx_time_ns", 0) or time.time_ns()
+    try:
+        cfg.keylog.write_time(csalt, tim, rx_ns)
+    except OSError as exc:
+        log_warning("main_configurator", "key log write failed: %s", exc)
+        return
+    seed, salt = cfg.comm_keys.spsec_keys[3], cfg.comm_keys.spsec_salt[3]
+    if seed is None or salt is None:
+        if not cfg.keylog_comm_warned:
+            cfg.keylog_comm_warned = True
+            log_info("main_configurator", "key log: no Seed Key in the keys file, so only SPSEC_TIME is written "
+                     "(Wireshark needs the Seed Key itself to decrypt Sync, Heartbeat and data plane)")
+        return
+    first = ((tim >> 24) - 1) & ((1 << 40) - 1)
+    for k in range(-KEYLOG_EPOCHS_BEHIND, KEYLOG_EPOCHS_AHEAD + 1):
+        epoch = (first + k) & ((1 << 40) - 1)
+        if (csalt, epoch) in cfg.keylog_comm_done:
+            continue
+        key = hkdf_sha256(bytes(seed.key), epoch.to_bytes(5, "little") + csalt[:7], KEY_LEN)
+        try:
+            cfg.keylog.write_comm(csalt, epoch, key, bytes(salt.salt))
+        except OSError as exc:
+            log_warning("main_configurator", "key log write failed: %s", exc)
+            return
+        cfg.keylog_comm_done.add((csalt, epoch))
+
+
+KEYLOG_TIME_REQUEST_PID = 0x7E   # Participant ID the Time Sync request is sent under
+
+
+def configurator_request_time(cfg: Configurator, timeout_s: float = 2.0) -> Optional[tuple]:
+    """Send a Time Sync request (the Parameter Authentication Request a participant sends to synchronize)
+    and return (tim, csalt) of the response: the 64-bit synchronized time (0.1 ms ticks) and the 8-byte
+    csalt of the network, both in the clear. None when no Sync participant answers (none in SECURE
+    state). One frame on the bus. With a Seed Key in the keys file the tag of the answer is checked and an
+    answer with a wrong tag is ignored (returns None); without one it is taken as it is (Wireshark checks again)."""
+    cfg.last_time_response = None
+    base_id = 0x0AFF0000 | (SPSEC_CPMT_AUTH << 8) | KEYLOG_TIME_REQUEST_PID
+    rnd = os.urandom(RANDOM_SIZE)
+    cfg.pending_rnd = rnd
+    try:
+        if _send_appdata(cfg, AppData(base_id, rnd)) != 0:
+            return None
+        end = time.time() + timeout_s
+        while time.time() < end and cfg.last_time_response is None:
+            configurator_receive(cfg, 100)
+    finally:
+        cfg.pending_rnd = None
+    return cfg.last_time_response
+
+
+def configurator_keylog_time(cfg: Configurator, timeout_s: float = 2.0) -> bool:
+    """SPSEC_KEYLOGFILE: request the time (configurator_request_time) so that the response gives csalt
+    and time for the SPSEC_COMM lines. Only with a key log and a Seed Key. No answer is not an error.
+    Returns True when SPSEC_COMM lines were written."""
+    if cfg.keylog is None or cfg.comm_keys.spsec_keys[3] is None or cfg.comm_keys.spsec_salt[3] is None:
+        return False
+    before = len(cfg.keylog_comm_done)
+    if configurator_request_time(cfg, timeout_s) is None:
+        log_info("main_configurator", "key log: no Time Sync response (no Sync participant in SECURE state?)")
+        return False
+    return len(cfg.keylog_comm_done) > before
+
+
 def _wait_for_types(cfg: Configurator, per_attempt_ms: int, overall_ms: int, desired: set[int], ignore: set[int]) -> Optional[SPsecMessage]:
-    attempts = max(1, overall_ms // per_attempt_ms)
-    for _ in range(attempts):
-        msg = configurator_receive(cfg, per_attempt_ms)
+    # A deadline, not a frame count: unrelated frames must not use up the wait.
+    end = time.monotonic() + overall_ms / 1000.0
+    while True:
+        remaining_ms = int((end - time.monotonic()) * 1000)
+        if remaining_ms <= 0:
+            break
+        msg = configurator_receive(cfg, min(per_attempt_ms, remaining_ms))
         if not msg:
             continue
         t = msg.msg_type
@@ -392,8 +627,14 @@ def configurator_write_register(cfg: Configurator, target_pid: int, reg: int, da
                                      assoc2, 4, bytes(recv_wi.ciphertext), len(recv_wi.ciphertext), bytes(recv_wi.auth_tag), recv_wi.plaintext, AUTH_TAG_SIZE)
     if ret < 0:
         return ret
+    if recv_wi.plaintext[1] != 0:
+        return _session_error(reg, recv_wi.plaintext[1])
+    max_len = int.from_bytes(bytes(recv_wi.plaintext[4:8]), "little")
+    if max_len < data_len:
+        log_error("configurator", "Register 0x%02X accepts %u bytes, %u requested", reg, max_len, data_len)
+        return SESSION_ERR_BASE - 0x04
 
-    # Write segment in chunks (up to MAX_SEG_DATA bytes)
+    # Write segments carrying MAX_SEG_DATA bytes each until data_len is reached
     offset = 0
     while offset < data_len or (data_len == 0 and offset == 0):
         chunk_len = min(MAX_SEG_DATA, data_len - offset)
@@ -408,7 +649,7 @@ def configurator_write_register(cfg: Configurator, target_pid: int, reg: int, da
                                          assoc3, 4, ws.dat, ws.data_len, ws.ciphertext_ptr, ws.auth_tag, AUTH_TAG_SIZE)
         if ret < 0:
             return ret
-        ad2 = AppData(ws.address, bytes(ws.ciphertext_ptr) + bytes(ws.auth_tag))
+        ad2 = AppData(ws.address, _pad_canfd(bytes(ws.ciphertext_ptr) + bytes(ws.auth_tag)))
         ret = _send_appdata(cfg, ad2)
         if ret < 0:
             return ret
@@ -427,7 +668,7 @@ def configurator_write_register(cfg: Configurator, target_pid: int, reg: int, da
         if ret < 0:
             return ret
         if pt[0] != 0:
-            return -3
+            return _session_error(reg, pt[0])
         offset += chunk_len
         if data_len == 0:
             break
@@ -471,15 +712,17 @@ def configurator_read_register(cfg: Configurator, target_pid: int, reg: int, reg
     if ret < 0:
         return ret
 
-    # Parse actual register length from Read-Initiate response
+    # Parse register length and error code from the Read-Initiate response
     if len(recv_ri.plaintext) < 8:
         log_error("configurator", "Read initiate response plaintext too short: %d", len(recv_ri.plaintext))
         return -4
     resp_reg = recv_ri.plaintext[0]
-    actual_len = int.from_bytes(bytes(recv_ri.plaintext[4:8]), "little")
     if resp_reg != reg:
         log_error("configurator", "Read initiate response for unexpected register 0x%02X, expected 0x%02X", resp_reg, reg)
         return -4
+    if recv_ri.plaintext[1] != 0:
+        return _session_error(reg, recv_ri.plaintext[1])
+    actual_len = int.from_bytes(bytes(recv_ri.plaintext[4:8]), "little")
     if actual_len > reg_bytes_len:
         log_error("configurator", "Read initiate response length %u larger than requested buffer %u", actual_len, reg_bytes_len)
         return -5
@@ -489,45 +732,68 @@ def configurator_read_register(cfg: Configurator, target_pid: int, reg: int, reg
         log_info("configurator", "Register 0x%02X is empty (length 0)", reg)
         return 0
 
-    # Read Segment
-    cfg.session_cnt += 1
-    rs = SPsecClientReadSegmentRequest(target_pid, cfg.session_cnt)
-    set_read_segment_request_address(rs)
+    # Read Segments: each carries MAX_SEG_DATA bytes until actual_len is read
+    # (SPsec201 v1.38 §6.2); the tag follows the data, FFh padding the tag.
+    value = bytearray()
+    while len(value) < actual_len:
+        seg_len = min(MAX_SEG_DATA, actual_len - len(value))
+        cfg.session_cnt += 1
+        rs = SPsecClientReadSegmentRequest(target_pid, cfg.session_cnt)
+        set_read_segment_request_address(rs)
 
-    nonce = generate_nonce_from_session_cnt(cfg.session_cnt, cfg.session_auth_tag_data.spsec_salt)
-    assoc3 = rs.address.to_bytes(4, "little")
-    tag = compute_tag_only(bytes(cfg.session_key), nonce, assoc3, AUTH_TAG_SIZE, cfg.algorithm)
-    rs.auth_tag[:] = tag
-    ad2 = AppData(rs.address, bytes(rs.auth_tag))
-    ret = _send_appdata(cfg, ad2)
-    if ret < 0:
-        return ret
-    msg2 = _wait_for_types(cfg, 100, 500, {SPSEC_MSGTYPE_SERVER_READ_SEGMENT}, {SPSEC_MSGTYPE_APP_DATA})
-    if not msg2:
-        return -5
-    recv_rs: SPsecServerReadSegmentResponse = msg2.msg_content  # type: ignore
-    cfg.session_cnt += 1
-    if (recv_rs.cnt & 0xFF) != (cfg.session_cnt & 0xFF):
-        log_error("configurator", "Counter LSB mismatch: expected 0x%02X, got 0x%02X", cfg.session_cnt & 0xFF, recv_rs.cnt & 0xFF)
-        return -8
-    assoc4 = recv_rs.address.to_bytes(4, "little")
-    # Slice ciphertext and tag based on negotiated actual_len
-    raw = bytes(recv_rs.ciphertext_ptr or b"") + bytes(recv_rs.auth_tag)
-    real_ct = raw[:actual_len]
-    real_tag = raw[actual_len:actual_len + AUTH_TAG_SIZE]
-    pt = bytearray(actual_len)
-    ret = spsec_decrypt_with_session(cfg.crypto_handler, bytes(cfg.session_key), cfg.session_cnt, cfg.session_auth_tag_data.spsec_salt,
-                                     assoc4, 4, real_ct, actual_len, real_tag, pt, AUTH_TAG_SIZE)
-    if ret < 0:
-        return ret
+        nonce = generate_nonce_from_session_cnt(cfg.session_cnt, cfg.session_auth_tag_data.spsec_salt, crypto_get_nonce_len(cfg.algorithm))
+        assoc3 = rs.address.to_bytes(4, "little")
+        tag = compute_tag_only(bytes(cfg.session_key), nonce, assoc3, AUTH_TAG_SIZE, cfg.algorithm)
+        rs.auth_tag[:] = tag
+        ad2 = AppData(rs.address, bytes(rs.auth_tag))
+        ret = _send_appdata(cfg, ad2)
+        if ret < 0:
+            return ret
+        msg2 = _wait_for_types(cfg, 100, 500, {SPSEC_MSGTYPE_SERVER_READ_SEGMENT}, {SPSEC_MSGTYPE_APP_DATA})
+        if not msg2:
+            return -5
+        recv_rs: SPsecServerReadSegmentResponse = msg2.msg_content  # type: ignore
+        cfg.session_cnt += 1
+        if (recv_rs.cnt & 0xFF) != (cfg.session_cnt & 0xFF):
+            log_error("configurator", "Counter LSB mismatch: expected 0x%02X, got 0x%02X", cfg.session_cnt & 0xFF, recv_rs.cnt & 0xFF)
+            return -8
+        assoc4 = recv_rs.address.to_bytes(4, "little")
+        raw = bytes(recv_rs.ciphertext_ptr or b"") + bytes(recv_rs.auth_tag)
+        if len(raw) < seg_len + AUTH_TAG_SIZE:
+            log_error("configurator", "Read segment too short for %u data bytes", seg_len)
+            return -5
+        real_ct = raw[:seg_len]
+        real_tag = raw[seg_len:seg_len + AUTH_TAG_SIZE]
+        pt = bytearray(seg_len)
+        ret = spsec_decrypt_with_session(cfg.crypto_handler, bytes(cfg.session_key), cfg.session_cnt, cfg.session_auth_tag_data.spsec_salt,
+                                         assoc4, 4, real_ct, seg_len, real_tag, pt, AUTH_TAG_SIZE)
+        if ret < 0:
+            return ret
+        value += pt
     # Returns 0 on success, not the byte count: callers test `ret == 0`
-    # (device_discovery.py:107, cli/main.py:76,83,89,95).
+    # (device_discovery.py, cli/main.py).
     to_copy = min(actual_len, len(reg_bytes))
-    reg_bytes[:to_copy] = pt[:to_copy]
+    reg_bytes[:to_copy] = value[:to_copy]
     return 0
 
 
+_warned_in_band_provisioning = False
+
+
+def _warn_in_band_provisioning(cfg: Configurator, key_selector: int) -> None:
+    """The Device Claim Token is public: writing the Provisioning Key in its session shows it to every listener, and
+    with it all keys written later (ADR 0010). SPsec201 asks for a trusted environment; said once per run."""
+    global _warned_in_band_provisioning
+    if (key_selector == SPSEC_KEY_SELECTOR_PROVISIONING_KEY and not _warned_in_band_provisioning
+            and cfg.session_auth_tag_data.key_selector[0] == SPSEC_KEY_SELECTOR_ZERO_KEY):
+        _warned_in_band_provisioning = True
+        log_warning("main_configurator", "Writing the Provisioning Key in a Device Claim Token session: anyone listening on this "
+                                 "bus learns it and every key written after it. Do this only in a trusted environment "
+                                 "(SPsec201), with nothing else on the bus and no capture kept.")
+
+
 def configurator_write_key(cfg: Configurator, target_pid: int, key_selector: int) -> int:
+    _warn_in_band_provisioning(cfg, key_selector)
     reg_map = {
         SPSEC_KEY_SELECTOR_PROVISIONING_KEY: SPSEC_REG_PROVISIONING_KEY,
         SPSEC_KEY_SELECTOR_INTEGRATOR_KEY: SPSEC_REG_INTEGRATOR_KEY,
@@ -606,7 +872,7 @@ def configurator_terminate_session(cfg: Configurator, target_pid: int) -> int:
     msg = SPsecSessionTerminateMessage(target_pid, cfg.session_cnt)
     set_session_terminate_request_address(msg)
 
-    nonce = generate_nonce_from_session_cnt(cfg.session_cnt, cfg.session_auth_tag_data.spsec_salt)
+    nonce = generate_nonce_from_session_cnt(cfg.session_cnt, cfg.session_auth_tag_data.spsec_salt, crypto_get_nonce_len(cfg.algorithm))
     assoc = msg.address.to_bytes(4, "little")
     tag = compute_tag_only(bytes(cfg.session_key), nonce, assoc, AUTH_TAG_SIZE, cfg.algorithm)
     msg.auth_tag[:] = tag
@@ -621,9 +887,13 @@ def configurator_terminate_session(cfg: Configurator, target_pid: int) -> int:
     ret = _send_appdata(cfg, ad)
     if ret < 0:
         return ret
-    # Wait for server terminate response and verify tag — max 3 attempts
-    for _ in range(3):
-        inc = configurator_receive(cfg, 1000)
+    # Wait for server terminate response and verify tag — up to 3 s, counted in time, not in frames
+    end = time.monotonic() + 3.0
+    while True:
+        remaining_ms = int((end - time.monotonic()) * 1000)
+        if remaining_ms <= 0:
+            break
+        inc = configurator_receive(cfg, min(1000, remaining_ms))
         if not inc:
             continue
         if inc.msg_type != SPSEC_MSGTYPE_SERVER_TERMINATE:
@@ -639,7 +909,7 @@ def configurator_terminate_session(cfg: Configurator, target_pid: int) -> int:
         resp_cnt_lsb = resp.cnt & 0xFF
         resp_addr_cnt_lsb = (resp.address >> 16) & 0xFF
         log_info("conf_session_management", "Terminate response: cnt=%u (lsb=%u), addr=%08x (lsb=%u)", resp.cnt, resp_cnt_lsb, resp.address, resp_addr_cnt_lsb)
-        nonce2 = generate_nonce_from_session_cnt(cfg.session_cnt, cfg.session_auth_tag_data.spsec_salt)
+        nonce2 = generate_nonce_from_session_cnt(cfg.session_cnt, cfg.session_auth_tag_data.spsec_salt, crypto_get_nonce_len(cfg.algorithm))
         tag2 = compute_tag_only(bytes(cfg.session_key), nonce2, resp.address.to_bytes(4, "little"), AUTH_TAG_SIZE, cfg.algorithm)
         log_array(LOG_LEVEL_DEBUG, "conf_session_management", "Terminate response nonce:", nonce2, len(nonce2))
         log_array(LOG_LEVEL_DEBUG, "conf_session_management", "Terminate response assoc (addr LE):", resp.address.to_bytes(4, "little"), 4)
@@ -714,6 +984,69 @@ def configurator_factory_reset(cfg: Configurator, target_pid: int, legacy: bool 
         configurator_terminate_session(cfg, target_pid)
 
 
+def _write_magic(cfg: Configurator, target_pid: int, key_selector: int, reg: int,
+                 magic: bytes, what: str) -> int:
+    ret = configurator_start_session(cfg, target_pid, key_selector, SESSION_TIMEOUT_S)
+    if ret < 0:
+        log_error("configurator", "Failed to start session for %s: %d", what, ret)
+        return ret
+    try:
+        ret = configurator_write_register(cfg, target_pid, reg, magic, 4)
+        if ret < 0:
+            log_error("configurator", "%s (0x%02X) failed: %d", what, reg, ret)
+            return ret
+        log_info("configurator", "%s (0x%02X) written for PID %d", what, reg, target_pid)
+        return 0
+    finally:
+        configurator_terminate_session(cfg, target_pid)
+
+
+def configurator_device_reset(cfg: Configurator, target_pid: int,
+                              key_selector: int = SPSEC_KEY_SELECTOR_INTEGRATOR_KEY) -> int:
+    """Device Reset (SPsec302 v1.44 §2.3.5.6): 4E5E1205h to 7Dh. The device
+    resets once the transfer is completed, activating pending settings."""
+    return _write_magic(cfg, target_pid, key_selector, SPSEC_REG_DEVICE_RESET,
+                        SPSEC_DEVICE_RESET_MAGIC, "Device Reset")
+
+
+def configurator_set_can_fd_bitrate(cfg: Configurator, target_pid: int, nominal_bps: int, data_bps: int,
+                                    key_selector: int = SPSEC_KEY_SELECTOR_INTEGRATOR_KEY) -> int:
+    """CAN FD bit rate (SPsec302 V40 2.3.5.5): write 7Bh in an Integrator Key
+    session; the participant switches at its next power cycle (Device Reset
+    7Dh). It rejects rates its CAN driver cannot run."""
+    if nominal_bps not in SPSEC_CAN_NOMINAL_BITRATES or data_bps not in SPSEC_CAN_DATA_BITRATES:
+        log_error("configurator", "No 7Bh value for %d / %d bit/s", nominal_bps, data_bps)
+        return -1
+    value = bytes([SPSEC_CAN_NOMINAL_BITRATES[nominal_bps], SPSEC_CAN_DATA_BITRATES[data_bps]])
+    ret = configurator_start_session(cfg, target_pid, key_selector, SESSION_TIMEOUT_S)
+    if ret < 0:
+        log_error("configurator", "Failed to start session for CAN FD bit rate: %d", ret)
+        return ret
+    try:
+        ret = configurator_write_register(cfg, target_pid, SPSEC_REG_CAN_FD_BIT_RATE, value, 2)
+        if ret < 0:
+            log_error("configurator", "CAN FD bit rate (0x7B) failed: %d", ret)
+            return ret
+        log_info("configurator", "CAN FD bit rate %d / %d bit/s written for PID %d", nominal_bps, data_bps,
+                 target_pid)
+        return 0
+    finally:
+        configurator_terminate_session(cfg, target_pid)
+
+
+def configurator_reset_uncommissioned(cfg: Configurator, target_pid: int) -> int:
+    """Reset to Uncommissioned (SPsec302 v1.44 §2.3.5.7): AD04E5E1h to 7Eh in a
+    Provisioning Key session; all keys would be erased on the next power cycle.
+    The SPsec participants (canopens_participant_linux, -lpc55s16) refuse it over
+    the bus in every session (a manufacturer procedure): the write returns -107
+    (07h, write access not allowed), and a participant with an Integrator Key
+    gives no Provisioning Key session at all (-6). configurator_factory_reset
+    (7Fh) and configurator_device_reset erase the Integrator and Seed sets."""
+    return _write_magic(cfg, target_pid, SPSEC_KEY_SELECTOR_PROVISIONING_KEY,
+                        SPSEC_REG_RESET_UNCOMMISSIONED,
+                        SPSEC_RESET_UNCOMMISSIONED_MAGIC, "Reset to Uncommissioned")
+
+
 def configurator_bootstrap_device(
     cfg: Configurator,
     target_pid: int,
@@ -724,8 +1057,12 @@ def configurator_bootstrap_device(
     seed_salt: bytes,
     seed_key_id: int,
 ) -> int:
-    """Provision a fresh device: open a provisioning-key session, write the
-    integrator and seed keys/salts/IDs, then verify by reading status back."""
+    """Provision a device that holds a Provisioning Key and no Integrator Key:
+    write the Integrator set in a Provisioning Key session, then the Seed set
+    in a session on the Integrator Key just written (ADR 0009: a Provisioning
+    Key session may not write the Seed set), then read the status back. The
+    new Integrator key and salt are installed in cfg.comm_keys for that
+    session, as configurator_establish_keys_sequential does."""
 
 
     if len(integrator_key) != KEY_LEN or len(seed_key) != KEY_LEN:
@@ -758,14 +1095,8 @@ def configurator_bootstrap_device(
         return ret
     
     try:
-        # Step 2: Provision integrator key (first invalidate Key ID with 0xFFFFFFFF)
+        # Step 2: Provision integrator key (key, salt, then Key ID; SPsec302 v1.42 §2.3.1)
         log_info("configurator", "Provisioning integrator key...")
-        invalid_key_id_bytes = b"\xFF\xFF\xFF\xFF"
-        ret = configurator_write_register(cfg, target_pid, SPSEC_REG_INTEGRATOR_KEY_ID, invalid_key_id_bytes, 4)
-        if ret < 0:
-            log_error("configurator", "Failed to invalidate integrator key ID: %d", ret)
-            return ret
-
         ret = configurator_write_register(cfg, target_pid, SPSEC_REG_INTEGRATOR_KEY, integrator_key, KEY_LEN)
         if ret < 0:
             log_error("configurator", "Failed to write integrator key: %d", ret)
@@ -784,21 +1115,20 @@ def configurator_bootstrap_device(
             log_error("configurator", "Failed to write integrator key ID: %d", ret)
             return ret
 
-        # Step 5: Terminate Provisioning session and start Integrator session to write Seed key
+        # Step 5: Terminate Provisioning session and start Integrator session to write Seed key.
+        # The session runs on the Integrator key just written, not on the one of the keys file.
         log_info("configurator", "Terminating Provisioning session to establish Integrator session for Seed key")
         configurator_terminate_session(cfg, target_pid)
+        idx = SPSEC_KEY_SELECTORS.index(SPSEC_KEY_SELECTOR_INTEGRATOR_KEY)
+        cfg.comm_keys.spsec_keys[idx] = spseckey_new(integrator_key_id, integrator_key)
+        cfg.comm_keys.spsec_salt[idx] = spsecsalt_new(integrator_salt)
         ret = configurator_start_session(cfg, target_pid, SPSEC_KEY_SELECTOR_INTEGRATOR_KEY, SESSION_TIMEOUT_S)
         if ret < 0:
             log_error("configurator", "Failed to start Integrator session for Seed key: %d", ret)
             return ret
 
-        # Step 6: Provision seed key (first invalidate Key ID with 0xFFFFFFFF)
+        # Step 6: Provision seed key (key, salt, then Key ID)
         log_info("configurator", "Provisioning seed key...")
-        ret = configurator_write_register(cfg, target_pid, SPSEC_REG_SEED_KEY_ID, invalid_key_id_bytes, 4)
-        if ret < 0:
-            log_error("configurator", "Failed to invalidate seed key ID: %d", ret)
-            return ret
-
         ret = configurator_write_register(cfg, target_pid, SPSEC_REG_SEED_KEY, seed_key, KEY_LEN)
         if ret < 0:
             log_error("configurator", "Failed to write seed key: %d", ret)
@@ -845,17 +1175,20 @@ def configurator_establish_keys_sequential(
     seed_salt: Optional[bytes] = None,
     seed_key_id: Optional[int] = None,
 ) -> int:
-    """Write keys one at a time up the ladder from initial_key_selector
-    (Zero->Prov->Integrator->Seed); provisioning_* args only needed from Zero."""
+    """Write the key sets up the installation chain from initial_key_selector
+    (Device Claim Token -> Provisioning -> Integrator -> Seed), opening a new
+    session with each key just written; provisioning_* args are only needed
+    when starting from the Device Claim Token (Zero) session."""
 
     
     # Key sequence mapping: {initial_key: [keys_to_write]}
     KEY_SEQUENCE = {
-        SPSEC_KEY_SELECTOR_ZERO_KEY: [SPSEC_KEY_SELECTOR_INTEGRATOR_KEY, SPSEC_KEY_SELECTOR_SEED_KEY],  # Zero → Integrator → Seed (when no Prov Key)
+        # SPsec201 v1.38 §2.4.1 / SPsec302 v1.44 §2.3.1: Device Claim Token session writes the Provisioning
+        # set, Provisioning session the Integrator set, Integrator session the Seed set.
+        SPSEC_KEY_SELECTOR_ZERO_KEY: [SPSEC_KEY_SELECTOR_PROVISIONING_KEY, SPSEC_KEY_SELECTOR_INTEGRATOR_KEY, SPSEC_KEY_SELECTOR_SEED_KEY],
         SPSEC_KEY_SELECTOR_PROVISIONING_KEY: [SPSEC_KEY_SELECTOR_INTEGRATOR_KEY, SPSEC_KEY_SELECTOR_SEED_KEY],     # Provisioning → Integrator → Seed
         SPSEC_KEY_SELECTOR_INTEGRATOR_KEY: [SPSEC_KEY_SELECTOR_SEED_KEY],         # Integrator → Seed
-        # No Seed entry: the Seed key cannot open a configuration session
-        # (SPsec201 §2.4, REQ-PART-025), so it is never a valid starting rung.
+        # No Seed entry: a Seed key session cannot write any key set.
     }
     
     # Key selector to register mapping
@@ -917,6 +1250,20 @@ def configurator_establish_keys_sequential(
         if len(seed_salt) > SALT_LEN:
             seed_salt = seed_salt[:SALT_LEN]
     
+    # Session keys come from cfg.comm_keys; install the key material we were
+    # handed so the ladder never mixes it with a different keys file.
+    def _install(selector: int, key: Optional[bytes], salt: Optional[bytes],
+                 key_id: Optional[int] = None) -> None:
+        if key and salt and len(key) == KEY_LEN and len(salt) >= SALT_LEN:
+            idx = SPSEC_KEY_SELECTORS.index(selector)
+            cfg.comm_keys.spsec_keys[idx] = spseckey_new(key_id if key_id is not None else key_id_for(key), key)
+            cfg.comm_keys.spsec_salt[idx] = spsecsalt_new(salt[:SALT_LEN])
+
+    if initial_key_selector == SPSEC_KEY_SELECTOR_PROVISIONING_KEY:
+        _install(initial_key_selector, provisioning_key, provisioning_salt)
+    elif initial_key_selector == SPSEC_KEY_SELECTOR_INTEGRATOR_KEY:
+        _install(initial_key_selector, integrator_key, integrator_salt)
+
     # Start with initial session
     current_key_selector = initial_key_selector
     log_info("configurator", "Starting initial session with key selector %d (%s)",
@@ -952,13 +1299,7 @@ def configurator_establish_keys_sequential(
             
             log_info("configurator", "Writing %s key (selector %d)...", key_name, key_selector)
 
-            # Invalidate key ID first per SPsec302 §2.3.1 (write 0xFFFFFFFF)
-            invalid_key_id_bytes = b"\xFF\xFF\xFF\xFF"
-            ret = configurator_write_register(cfg, target_pid, reg_key_id, invalid_key_id_bytes, 4)
-            if ret < 0:
-                log_error("configurator", "Failed to invalidate %s key ID: %d", key_name, ret)
-                return ret
-
+            # Order key, salt, Key ID in one session (SPsec302 v1.42 §2.3.1)
             # Write key
             ret = configurator_write_register(cfg, target_pid, reg_key, key_data, KEY_LEN)
             if ret < 0:
@@ -979,6 +1320,7 @@ def configurator_establish_keys_sequential(
                 return ret
             
             log_info("configurator", "Successfully wrote %s key, salt, and key ID", key_name)
+            _install(key_selector, key_data, salt_data, key_id_value)
             
             # If this is not the last key, terminate session and start new one with this key
             if key_selector != keys_to_write[-1]:

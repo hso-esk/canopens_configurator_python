@@ -7,7 +7,8 @@
 # This file is licensed as described in the "LICENSE" file
 # included within the root folder of this work.
 
-"""Authenticated code update transport: capabilities/pubkey/chunks (regs 0x90-0x92)."""
+"""Authenticated code update transport: capabilities/pubkey/chunks (regs
+D0h-D2h, a manufacturer-specific extension)"""
 
 from __future__ import annotations
 
@@ -22,17 +23,18 @@ from .configurator import (
 from .logging_util import log_info, log_error, log_warning
 from .spsec_definitions import KEY_LEN
 
-SPSEC_REG_CODE_UPDATE_CAPABILITIES = 0x90
-SPSEC_REG_PUBLIC_AUTH_KEY = 0x91
-SPSEC_REG_CODE_UPDATE_FILE = 0x92
+SPSEC_REG_CODE_UPDATE_CAPABILITIES = 0xD0
+SPSEC_REG_PUBLIC_AUTH_KEY = 0xD1
+SPSEC_REG_CODE_UPDATE_FILE = 0xD2
 
-#: Maximum firmware image size accepted by register 92h (4096 bytes).
+#: Participant D2h register is bounded by SPSEC_REG_CODE_UPDATE_FILE_MAX_LEN (4096 bytes);
+#: refuse larger images before Write Initiate.
 MAX_IMAGE_BYTES = 4096
 
 
 @dataclass
 class CodeUpdateCapabilities:
-    """Decoded 90h word (SPsec302 §2.3.7.1)."""
+    """Decoded D0h word (extension; formerly 90h, SPsec302 v1.40 §2.3.7.1)."""
 
     raw: int
     update_capable: bool
@@ -51,7 +53,7 @@ class CodeUpdateCapabilities:
 def read_code_update_capabilities(
     cfg: Configurator, target_pid: int
 ) -> Optional[CodeUpdateCapabilities]:
-    """Read and decode 90h. Returns None if the register cannot be read."""
+    """Read and decode D0h. Returns None if the register cannot be read."""
     buf = bytearray(4)
     ret = configurator_read_register(
         cfg, target_pid, SPSEC_REG_CODE_UPDATE_CAPABILITIES, buf, 4
@@ -87,7 +89,7 @@ def upload_code_update_file(
     image: bytes,
     check_capability: bool = True,
 ) -> int:
-    """Write `image` to 92h. Success means bytes were stored, NOT verified -
+    """Write `image` to D2h. Success means bytes were stored, NOT verified -
     image format/signature scheme is undefined in SPsec302 §2.3.7.3."""
     if not image:
         log_error("code_update", "Refusing to upload an empty image")
@@ -107,12 +109,12 @@ def upload_code_update_file(
         if not caps.update_capable:
             log_error(
                 "code_update",
-                "PID %d reports no code update capability (90h bit 0 clear)",
+                "PID %d reports no code update capability (D0h bit 0 clear)",
                 target_pid,
             )
             return -3
 
-        # Check public key availability before starting firmware transfer.
+        # The participant fails the D2h write closed without a public key; warn before the transfer.
         if read_public_auth_key(cfg, target_pid) is None:
             log_warning(
                 "code_update",

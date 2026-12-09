@@ -15,7 +15,7 @@ from typing import Optional
 
 from .logging_util import log_info, log_error, log_debug
 from .messages import AppData, SPsecMessage
-from .spsec_definitions import SPSEC_CAN_EFF_FLAG, SPSEC_CAN_ID_MASK, SPSEC_MSGTYPE_APP_DATA
+from .spsec_definitions import SPSEC_CAN_ID_MASK, SPSEC_CAN_SFF_MASK, SPSEC_MSGTYPE_APP_DATA
 from .protocol_can import parse_received
 
 
@@ -52,15 +52,19 @@ def can_channel_receive(channel: CommChannel, timeout_ms: int) -> Optional[SPsec
     parsed = parse_received(base_id, data)
     if parsed is not None:
         return parsed
-    ad = AppData(base_id, data)
+    ts = getattr(msg, "timestamp", None)
+    ad = AppData(base_id, data, rx_time_ns=int(ts * 1_000_000_000) if ts else 0)
     return SPsecMessage(SPSEC_MSGTYPE_APP_DATA, ad)
 
 
 def channel_send_appdata(channel: CommChannel, message: AppData) -> int:
+    # SPsec302 v1.42: CANopen identifiers (<= 0x7FF) stay 11-bit, only larger
+    # identifiers (SPsec control plane, bit 25 set) are 29-bit frames.
+    arb_id = message.address & SPSEC_CAN_ID_MASK
     frame = can.Message(
-        arbitration_id=message.address | SPSEC_CAN_EFF_FLAG,
+        arbitration_id=arb_id,
         data=bytes(message.data),
-        is_extended_id=True,
+        is_extended_id=arb_id > SPSEC_CAN_SFF_MASK,
         is_fd=True,
         bitrate_switch=True,
     )

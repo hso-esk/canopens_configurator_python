@@ -53,6 +53,16 @@ class WorkerThread(ABC, threading.Thread):
         self._cancelled = threading.Event()
         self._result_queue: queue.Queue[WorkerResult] = queue.Queue()
         self._status = WorkerStatus.PENDING
+
+    # Settings > Connection > TX Delay (µs); the GUI sets it before start().
+    tx_delay_us: int = 0
+
+    def _configurator(self, keys_file: Optional[str]):
+        """configurator_init on self.interface, with the TX delay of the settings."""
+        from ..core.configurator import configurator_init
+        cfg = configurator_init(self.interface, keys_file)
+        cfg.tx_delay_us = max(0, int(self.tx_delay_us or 0))
+        return cfg
     
     @property
     def cancelled(self) -> bool:
@@ -96,12 +106,14 @@ class WorkerThread(ABC, threading.Thread):
                 error=str(e),
             )
             self._status = WorkerStatus.FAILED
-            if self.on_error:
-                self.on_error(str(e))
         
         self._result_queue.put(result)
+        # One callback per failure: on_complete gets the FAILED result (with .error);
+        # on_error is only the fallback for a worker without on_complete.
         if self.on_complete:
             self.on_complete(result)
+        elif result.status == WorkerStatus.FAILED and self.on_error:
+            self.on_error(result.error or "")
     
     def get_result(self, timeout: Optional[float] = None) -> Optional[WorkerResult]:
         """Get the result of the worker (blocking)"""
@@ -130,10 +142,10 @@ class DiscoveryWorker(WorkerThread):
     def __init__(
         self,
         interface: str,
-        keys_file: str,
-        pid_range: range,
+        pid_range: range = range(1, 128),
+        keys_file: Optional[str] = None,
         timeout_per_device: float = 1.0,
-        key_selector: int = 1,  # Default to zero key
+        key_selector: int = 1,
         on_progress: Optional[Callable[[float, str], None]] = None,
         on_complete: Optional[Callable[[WorkerResult], None]] = None,
         on_error: Optional[Callable[[str], None]] = None,
@@ -165,7 +177,7 @@ class DiscoveryWorker(WorkerThread):
         
         log_debug("discovery_worker", "Initializing configurator...")
         try:
-            cfg = configurator_init(self.interface, self.keys_file)
+            cfg = self._configurator(self.keys_file)
             log_info("discovery_worker", "Configurator initialized successfully")
         except Exception as e:
             log_error("discovery_worker", "Failed to initialize configurator: %s", str(e))
@@ -258,7 +270,7 @@ class BootstrapWorker(WorkerThread):
         log_debug("bootstrap_worker", "Initializing configurator...")
         
         try:
-            cfg = configurator_init(self.interface, self.keys_file)
+            cfg = self._configurator(self.keys_file)
             log_info("bootstrap_worker", "Configurator initialized")
         except Exception as e:
             log_error("bootstrap_worker", "Failed to initialize configurator: %s", str(e))
@@ -344,8 +356,9 @@ class SequentialKeyEstablishmentWorker(WorkerThread):
         self.seed_salt = seed_salt
         self.seed_key_id = seed_key_id
     
-    def do_work(self) -> int:
-        """Establish keys sequentially"""
+    def do_work(self) -> "int | dict":
+        """Establish keys sequentially. Returns the re-read device fields
+        (dict, possibly empty) on success, a negative error code on failure."""
         from ..core.configurator import (
             configurator_init,
             configurator_destroy,
@@ -353,35 +366,40 @@ class SequentialKeyEstablishmentWorker(WorkerThread):
         )
         from ..core.logging_util import log_info, log_error, log_debug
         
-        key_name = self.KEY_NAMES.get(self.initial_key_selector, f"Key {self.initial_key_selector}")
         log_info("sequential_key_worker", "Starting sequential key establishment for PID %d", self.participant_id)
         log_info("sequential_key_worker", "Interface: %s, Keys file: %s", self.interface, self.keys_file)
-        log_info("sequential_key_worker", "Initial key selector: %d (%s)", self.initial_key_selector, key_name)
-        
-        # Determine how many keys will be written
-        KEY_SEQUENCE = {
-            1: [15, 14, 13],  # Zero → Provisioning → Integrator → Seed
-            15: [14, 13],     # Provisioning → Integrator → Seed
-            14: [13],         # Integrator → Seed
-            13: [],           # Seed → nothing
-        }
-        keys_to_write = KEY_SEQUENCE.get(self.initial_key_selector, [])
-        total_steps = len(keys_to_write) * 3  # Each key: key + salt + key_id
-        if total_steps == 0:
-            log_info("sequential_key_worker", "No keys to write (starting from Seed)")
-            return 0
-        
-        self.report_progress(0.05, f"Initializing connection with {key_name} key...")
-        log_debug("sequential_key_worker", "Initializing configurator...")
-        
+
+        self.report_progress(0.05, "Initializing connection...")
         try:
-            cfg = configurator_init(self.interface, self.keys_file)
+            cfg = self._configurator(self.keys_file)
             log_info("sequential_key_worker", "Configurator initialized")
         except Exception as e:
             log_error("sequential_key_worker", "Failed to initialize configurator: %s", str(e))
             raise
-        
+
         try:
+            if not self.initial_key_selector:
+                # Auto: the installed Key IDs are readable in a Device Claim
+                # Token session; open the session of the highest installed key.
+                from ..core.device_discovery import select_session_key
+                self.report_progress(0.07, "Reading installed key IDs...")
+                self.initial_key_selector = select_session_key(cfg, self.participant_id, 2.0)
+
+            key_name = self.KEY_NAMES.get(self.initial_key_selector, f"Key {self.initial_key_selector}")
+            log_info("sequential_key_worker", "Initial key selector: %d (%s)", self.initial_key_selector, key_name)
+
+            # Determine how many keys will be written
+            KEY_SEQUENCE = {
+                1: [15, 14, 13],  # Zero → Provisioning → Integrator → Seed
+                15: [14, 13],     # Provisioning → Integrator → Seed
+                14: [13],         # Integrator → Seed
+                13: [],           # Seed → nothing
+            }
+            keys_to_write = KEY_SEQUENCE.get(self.initial_key_selector, [])
+            if not keys_to_write:
+                log_info("sequential_key_worker", "No keys to write (starting from Seed)")
+                return 0
+
             if self.cancelled:
                 log_info("sequential_key_worker", "Key establishment cancelled")
                 return -1
@@ -407,12 +425,18 @@ class SequentialKeyEstablishmentWorker(WorkerThread):
             self.report_progress(0.95, "Verifying...")
             log_info("sequential_key_worker", "Sequential key establishment result: %d", result)
             
-            if result == 0:
-                self.report_progress(1.0, "Key establishment completed successfully")
-            else:
+            if result != 0:
                 self.report_progress(0.95, f"Key establishment failed with error: {result}")
-            
-            return result
+                return result
+
+            # Re-read the device over the new Integrator key so the UI shows
+            # real key IDs/status, not what we think we wrote.
+            self.report_progress(0.97, "Reading back device state...")
+            from ..core.device_discovery import discover_device
+            from ..core.spsec_definitions import SPSEC_KEY_SELECTOR_INTEGRATOR_KEY
+            device = discover_device(cfg, self.participant_id, 2.0, SPSEC_KEY_SELECTOR_INTEGRATOR_KEY)
+            self.report_progress(1.0, "Key establishment completed successfully")
+            return vars(device) if device else {}
         except Exception as e:
             log_error("sequential_key_worker", "Key establishment failed with exception: %s", str(e))
             raise
@@ -454,7 +478,7 @@ class FactoryResetWorker(WorkerThread):
         log_debug("reset_worker", "Initializing configurator...")
         
         try:
-            cfg = configurator_init(self.interface, self.keys_file)
+            cfg = self._configurator(self.keys_file)
             log_info("reset_worker", "Configurator initialized")
         except Exception as e:
             log_error("reset_worker", "Failed to initialize configurator: %s", str(e))
@@ -479,6 +503,41 @@ class FactoryResetWorker(WorkerThread):
         finally:
             log_debug("reset_worker", "Destroying configurator...")
             configurator_destroy(cfg)
+
+
+class BatchFactoryResetWorker(WorkerThread):
+    """Factory-reset several devices one after the other (batch_factory_reset)."""
+
+    def __init__(
+        self,
+        interface: str,
+        keys_file: str,
+        participant_ids: List[int],
+        on_progress: Optional[Callable[[float, str], None]] = None,
+        on_complete: Optional[Callable[[WorkerResult], None]] = None,
+        on_error: Optional[Callable[[str], None]] = None,
+    ):
+        super().__init__(on_progress, on_complete, on_error)
+        self.interface = interface
+        self.keys_file = keys_file
+        self.participant_ids = list(participant_ids)
+
+    def do_work(self) -> dict:
+        from ..core.configurator import configurator_destroy
+        from ..core.batch_operations import batch_factory_reset
+
+        self.report_progress(0.1, f"Resetting {len(self.participant_ids)} device(s)...")
+        cfg = self._configurator(self.keys_file)
+        try:
+            result = batch_factory_reset(cfg, self.participant_ids)
+        finally:
+            configurator_destroy(cfg)
+        return {
+            "total": result.total,
+            "successful": result.successful,
+            "failed": result.failed,
+            "failed_pids": list(result.failed_items),
+        }
 
 
 class KeyDistributionWorker(WorkerThread):
@@ -516,16 +575,29 @@ class KeyDistributionWorker(WorkerThread):
             raise ValueError(f"Group {self.group_id} not found")
         
         if not group.member_pids:
-            return {"total": 0, "successful": 0, "failed": 0, "failed_pids": []}
+            return {"total": 0, "successful": 0, "failed": 0, "failed_pids": [], "errors": {}}
         
         self.report_progress(0.2, "Initializing connection...")
-        cfg = configurator_init(self.interface, self.keys_file)
+        cfg = self._configurator(self.keys_file)
         
+        codes: dict = {}
         try:
-            result = distribute_group_keys(cfg, group_manager, self.group_id)
-            return {"result_code": result}
+            result = distribute_group_keys(cfg, group_manager, self.group_id, codes)
         finally:
             configurator_destroy(cfg)
+        # Per member, so that the GUI reports which ones failed and why. A
+        # group-level error (no keys) has no member codes: every member failed.
+        if not codes and result < 0:
+            codes = {pid: result for pid in group.member_pids}
+        failed_pids = sorted(pid for pid, code in codes.items() if code < 0)
+        return {
+            "total": len(group.member_pids),
+            "successful": len(codes) - len(failed_pids),
+            "failed": len(failed_pids),
+            "failed_pids": failed_pids,
+            "errors": {pid: codes[pid] for pid in failed_pids},
+            "result_code": result,
+        }
 
 
 class BatchBootstrapWorker(WorkerThread):
@@ -572,7 +644,7 @@ class BatchBootstrapWorker(WorkerThread):
         failed_pids = []
         total = len(self.participant_ids)
         
-        cfg = configurator_init(self.interface, self.keys_file)
+        cfg = self._configurator(self.keys_file)
         
         try:
             for i, pid in enumerate(self.participant_ids):
@@ -669,10 +741,10 @@ class ProvisionDiscoveredWorker(WorkerThread):
         from ..core.spsec_definitions import SPSEC_KEY_SELECTOR_ZERO_KEY
 
         self.report_progress(0.05, "Scanning for devices...")
-        scan_cfg = configurator_init(self.interface, self.keys_file)
+        scan_cfg = self._configurator(self.keys_file)
         try:
             devices = scan_network(
-                scan_cfg, self.start_pid, self.end_pid, self.timeout,
+                scan_cfg, range(self.start_pid, self.end_pid + 1), self.timeout,
                 key_selector=SPSEC_KEY_SELECTOR_ZERO_KEY)
         finally:
             configurator_destroy(scan_cfg)
@@ -690,7 +762,7 @@ class ProvisionDiscoveredWorker(WorkerThread):
         _time.sleep(self.settle_delay)
 
         successful, failed, failed_pids = 0, 0, []
-        cfg = configurator_init(self.interface, self.keys_file)
+        cfg = self._configurator(self.keys_file)
         try:
             for i, pid in enumerate(targets):
                 if self.cancelled:

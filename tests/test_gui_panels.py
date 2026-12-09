@@ -35,6 +35,8 @@ if not _NO_DISPLAY:
         from spsec_configurator.gui.device_panel import DevicePanel, DeviceDisplayInfo
         from spsec_configurator.gui.group_panel import GroupPanel, GroupDisplayInfo
         from spsec_configurator.gui.operations_panel import OperationsPanel
+        from spsec_configurator.gui.main_window import input_methods
+        from spsec_configurator.gui import scale
     except Exception:  # pragma: no cover - tkinter present but unusable
         _NO_DISPLAY = True
 
@@ -50,6 +52,38 @@ class _PanelTestCase(unittest.TestCase):
     def tearDown(self):
         self.root.update_idletasks()
         self.root.destroy()
+
+
+class TestInputMethods(_PanelTestCase):
+    """The X input method is off by default: with it the window takes about a minute to appear."""
+
+    def _state(self):
+        return str(self.root.tk.call("tk", "useinputmethods"))
+
+    def test_off_by_default(self):
+        self.assertFalse(input_methods(self.root, {}))
+        self.assertEqual(self._state(), "0")
+
+    def test_environment_keeps_it(self):
+        before = self._state()  # 1 only where an input method server answers
+        self.assertTrue(input_methods(self.root, {"SPSEC_GUI_INPUT_METHOD": "1"}))
+        self.assertEqual(self._state(), before)
+
+
+class TestScale(_PanelTestCase):
+    """Fonts and pixel sizes grow together"""
+
+    def test_default_and_environment(self):
+        self.assertEqual(scale.default_scale({}), 1.25)
+        self.assertEqual(scale.default_scale({"SPSEC_GUI_SCALE": "2"}), 2.0)
+        self.assertEqual(scale.default_scale({"SPSEC_GUI_SCALE": "x"}), 1.25)
+
+    def test_pixel_fonts_follow_the_screen_dpi_point_fonts_do_not(self):
+        self.assertEqual(scale.pixel_font_size(-12, 1.25, 192), -30)
+        self.assertEqual(scale.pixel_font_size(-12, 1.25, 96), -15)
+        self.assertEqual(scale.pixel_font_size(10, 1.25, 192), 12)
+        self.assertEqual(scale.xft_dpi("Xcursor.size:\t48\nXft.dpi:\t192\n"), 192.0)
+        self.assertEqual(scale.xft_dpi(""), 96.0)
 
 
 class TestDevicePanel(_PanelTestCase):
@@ -152,6 +186,24 @@ class TestOperationsPanel(_PanelTestCase):
         panel.rekey_seed_btn.invoke()
 
         self.assertEqual(seen.get("pid"), 120)
+
+    def test_bootstrap_defaults_to_auto_key_selection(self):
+        """ADR 0009: the first session key follows the installed keys, so the
+        panel passes no initial_key_selector unless the user picks one."""
+        seen = {}
+        panel = OperationsPanel(self.root, on_bootstrap=lambda pid, keys: seen.update(pid=pid, keys=keys))
+        self.root.update_idletasks()
+
+        panel.bootstrap_pid_entry.delete(0, "end")
+        panel.bootstrap_pid_entry.insert(0, "120")
+        panel.key_source_var.set("file")
+        panel._on_bootstrap_click()
+        self.assertEqual(seen.get("pid"), 120)
+        self.assertNotIn("initial_key_selector", seen["keys"])
+
+        panel.initial_key_selector_var.set("Integrator (14)")
+        panel._on_bootstrap_click()
+        self.assertEqual(seen["keys"]["initial_key_selector"], 14)
 
     def test_provision_discovered_batch_option_invokes_callback(self):
         """The scan-then-provision flow must be selectable in Batch Operations."""

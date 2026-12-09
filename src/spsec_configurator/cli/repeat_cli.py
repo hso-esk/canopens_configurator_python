@@ -25,16 +25,8 @@ except Exception:
     serial = None  
 
 from ..core.logging_util import configure_logging, log_info, log_error
-from ..core.spsec_definitions import SESSION_TIMEOUT_S, SPSEC_KEY_SELECTORS
-from ..core.configurator import (
-    configurator_init,
-    configurator_destroy,
-    configurator_start_session,
-    configurator_write_key,
-    configurator_write_salt,
-    configurator_write_key_id,
-    configurator_terminate_session,
-)
+from ..core.configurator import configurator_init, configurator_destroy
+from .repeat_cycle import PHASES, add_cycle_arguments, prepare, run_cycle
 
 
 def _ensure_parent_dir(path: str) -> None:
@@ -47,30 +39,10 @@ def _iso_now() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
-def _run_one_provision_cycle(cfg, pid: int) -> int:
-    # Mirrors the legacy demo block in cli.py lines ~97-104
-    for i in range(0, 3):
-        ret = configurator_start_session(cfg, pid, SPSEC_KEY_SELECTORS[i], SESSION_TIMEOUT_S)
-        if ret < 0:
-            return ret
-        try:
-            ret = configurator_write_key(cfg, pid, i + 1)
-            if ret < 0:
-                return ret
-            ret = configurator_write_salt(cfg, pid, i + 1)
-            if ret < 0:
-                return ret
-            ret = configurator_write_key_id(cfg, pid, i + 1)
-            if ret < 0:
-                return ret
-        finally:
-            configurator_terminate_session(cfg, pid)
-    return 0
-
-
 def main(argv: list[str] | None = None) -> int:
     argv = argv if argv is not None else sys.argv[1:]
-    p = argparse.ArgumentParser(description="Repeat provisioning block and record timing stats")
+    p = argparse.ArgumentParser(description="Repeat the provisioning cycle on one participant and record timing stats "
+                                            "(cycles: see repeat_cycle.py)")
     p.add_argument("-i", "--interface", default="vcan0")
     p.add_argument("-p", "--pid", type=int, required=True)
     p.add_argument("-k", "--keys_file", default="keys.txt")
@@ -116,6 +88,7 @@ def main(argv: list[str] | None = None) -> int:
         default="serial_logs.csv",
         help="CSV file to write projected serial logs (UTC aligned)",
     )
+    add_cycle_arguments(p)
     args = p.parse_args(argv)
 
     configure_logging(args.log_level)
@@ -130,6 +103,10 @@ def main(argv: list[str] | None = None) -> int:
 
     cfg = configurator_init(args.interface, args.keys_file)
     cfg.tx_delay_us = max(0, int(args.tx_delay_us))
+    rc, ctx = prepare(args, cfg)
+    if rc:
+        configurator_destroy(cfg)
+        return rc
 
     durations_ms: list[float] = []
     successes = 0
@@ -310,7 +287,7 @@ def main(argv: list[str] | None = None) -> int:
                             elif re_clienthello.search(message):
                                 mm = re_clienthello.search(message)
                                 parsed_summary = f"ClientHello pid={mm.group(1)}"
-                                # Reset relative anchor on ClientHello with projected timestamp.
+                                # Reset relative anchor on ClientHello. Set after project_tick() below.
                             elif re_clientfinish.search(message):
                                 mm = re_clientfinish.search(message)
                                 parsed_summary = f"ClientFinish pid={mm.group(1)}"
@@ -375,6 +352,7 @@ def main(argv: list[str] | None = None) -> int:
                     "duration_ms",
                     "status",
                     "ret_code",
+                    *PHASES,
                 ])
 
             for iteration in range(1, args.repeats + 1):
@@ -382,11 +360,12 @@ def main(argv: list[str] | None = None) -> int:
                 t0 = time.perf_counter_ns()
                 ret_code = 0
                 status = "ok"
+                phases: dict = {}
                 try:
                     with phase_lock:
                         phase_state["iteration"] = iteration
                         phase_state["phase"] = "run"
-                    ret_code = _run_one_provision_cycle(cfg, args.pid)
+                    ret_code = run_cycle(args, cfg, ctx, phases)
                     if ret_code < 0:
                         status = "fail"
                 except Exception as ex:  # noqa: BLE001
@@ -396,7 +375,8 @@ def main(argv: list[str] | None = None) -> int:
                 t1 = time.perf_counter_ns()
                 end_iso = _iso_now()
                 duration_ms = (t1 - t0) / 1_000_000.0
-                writer.writerow([iteration, start_iso, end_iso, f"{duration_ms:.3f}", status, ret_code])
+                writer.writerow([iteration, start_iso, end_iso, f"{duration_ms:.3f}", status, ret_code,
+                                 *(f"{phases[k]:.3f}" if k in phases else "" for k in PHASES)])
                 if status == "ok":
                     successes += 1
                     durations_ms.append(duration_ms)

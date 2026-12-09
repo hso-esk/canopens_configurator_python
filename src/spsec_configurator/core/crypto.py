@@ -81,6 +81,11 @@ class CryptoHandler:
     algorithm: CryptoAlgorithm = CryptoAlgorithm.CRYPTO_ALGO_AES_GCM
 
 
+def crypto_get_nonce_len(algorithm: CryptoAlgorithm) -> int:
+    """Nonce length the AEAD method requires (mirrors C crypto_get_nonce_len)."""
+    return 16 if algorithm == CryptoAlgorithm.CRYPTO_ALGO_ASCON128 else 12
+
+
 def crypto_handler_set_context(handler: CryptoHandler, key: bytes, nonce: bytes, nonce_len: int, tag_len: int, algorithm: Optional[CryptoAlgorithm] = None) -> int:
     if len(nonce) != nonce_len:
         return -1
@@ -89,6 +94,9 @@ def crypto_handler_set_context(handler: CryptoHandler, key: bytes, nonce: bytes,
     handler.mac_len = tag_len
     if algorithm is not None:
         handler.algorithm = algorithm
+    if handler.algorithm == CryptoAlgorithm.CRYPTO_ALGO_ASCON128 and not HAS_ASCON:
+        log_error("crypto", "ASCON-128 not available: no wolfSSL library with ASCON found (set WOLFSSL_LIB_PATH)")
+        return -1
     log_debug("crypto", "%s key set successfully", crypto_algorithm_name(handler.algorithm))
     log_array(LOG_LEVEL_DEBUG, "crypto", "Nonce", handler.nonce, len(handler.nonce))
     log_debug("crypto", "Tag length set: %d", handler.mac_len)

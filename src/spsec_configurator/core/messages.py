@@ -145,6 +145,7 @@ class SPsecHeartbeatMessage:
 class AppData:
     address: int
     data: bytes
+    rx_time_ns: int = 0     # receive time (Unix epoch, ns) from the CAN driver; 0 = unknown
 
 
 @dataclass
@@ -185,18 +186,20 @@ def calculate_shared_cnt(data: ConfigurationSessionAuthTagData) -> int:
     return xor_bytes[0] | (xor_bytes[1] << 8) | (xor_bytes[2] << 16) | (xor_bytes[3] << 24)
 
 
-def generate_nonce_from_session_cnt(session_cnt: int, salt: "SPsecSalt") -> bytes:
+def generate_nonce_from_session_cnt(session_cnt: int, salt: "SPsecSalt",
+                                    nonce_len: int = REQUIRED_NONCE_LEN) -> bytes:
+    """32-bit counter (LE) followed by the lowest pre-shared salt bytes, as long
+    as the AEAD method requires (SPsec302 v1.44 §2.10, §3.4)."""
     if salt is None:
         raise ValueError("salt is required")
     if session_cnt >= 0xFFFFFFFF - 1000:
         raise ValueError(f"Session counter {session_cnt} is within wrap margin (1000)")
-    # Little-endian counter + salt bytes to fill 16
-    nonce = bytearray(REQUIRED_NONCE_LEN)
+    nonce = bytearray(nonce_len)
     nonce[0] = session_cnt & 0xFF
     nonce[1] = (session_cnt >> 8) & 0xFF
     nonce[2] = (session_cnt >> 16) & 0xFF
     nonce[3] = (session_cnt >> 24) & 0xFF
-    copy_len = min(len(salt.salt), REQUIRED_NONCE_LEN - 4)
+    copy_len = min(len(salt.salt), nonce_len - 4)
     nonce[4:4 + copy_len] = salt.salt[:copy_len]
     return bytes(nonce)
 

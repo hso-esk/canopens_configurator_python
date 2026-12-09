@@ -14,6 +14,7 @@ from __future__ import annotations
 import tkinter as tk
 from tkinter import ttk, messagebox
 from typing import Any, Optional, List, Tuple
+from . import scale
 from ..core.keys import generate_key_id
 import secrets
 
@@ -37,6 +38,7 @@ class BaseDialog(tk.Toplevel):
         self.grab_set()
         
         # Center on parent
+        width, height = scale.window_size(self, width, height)
         self.geometry(f"{width}x{height}")
         self.update_idletasks()
         
@@ -54,6 +56,11 @@ class BaseDialog(tk.Toplevel):
         
         # Create content
         self.create_widgets()
+        # nothing cut off: as large as the content asks, if that is more
+        self.update_idletasks()
+        need_w, need_h = self.winfo_reqwidth(), self.winfo_reqheight()
+        if need_w > width or need_h > height:
+            self.geometry(f"{max(width, need_w)}x{max(height, need_h)}")
         
         # Bind escape key
         self.bind("<Escape>", lambda e: self.on_cancel())
@@ -110,8 +117,8 @@ class ConfirmDialog(BaseDialog):
         msg_label = ttk.Label(
             msg_frame,
             text=self.message,
-            font=("TkDefaultFont", 11, "bold"),
-            wraplength=350,
+            font=scale.font(self, "bold", 1.15),
+            wraplength=scale.px(350),
         )
         msg_label.pack(anchor=tk.W)
         
@@ -119,7 +126,7 @@ class ConfirmDialog(BaseDialog):
             detail_label = ttk.Label(
                 msg_frame,
                 text=self.detail,
-                wraplength=350,
+                wraplength=scale.px(350),
                 foreground="gray",
             )
             detail_label.pack(anchor=tk.W, pady=(5, 0))
@@ -175,8 +182,8 @@ class ErrorDialog(BaseDialog):
         msg_label = ttk.Label(
             main_frame,
             text=self.message,
-            font=("TkDefaultFont", 11),
-            wraplength=400,
+            font=scale.font(self, factor=1.15),
+            wraplength=scale.px(400),
             foreground="red",
         )
         msg_label.pack(anchor=tk.W, pady=(0, 10))
@@ -190,7 +197,7 @@ class ErrorDialog(BaseDialog):
                 details_frame,
                 height=4,
                 wrap=tk.WORD,
-                font=("TkFixedFont", 9),
+                font=scale.mono(self),
             )
             details_text.insert(tk.END, self.details)
             details_text.configure(state=tk.DISABLED)
@@ -292,7 +299,7 @@ class KeyInputDialog(BaseDialog):
         key_label = ttk.Label(frame, text="Key (32 bytes hex):")
         key_label.grid(row=0, column=0, sticky=tk.W, pady=2)
         
-        key_entry = ttk.Entry(frame, width=70, font=("TkFixedFont", 9))
+        key_entry = ttk.Entry(frame, width=70, font=scale.mono(self))
         key_entry.grid(row=1, column=0, sticky=tk.EW, pady=(0, 5))
         self.entries[f"{prefix}_key"] = key_entry
         
@@ -300,7 +307,7 @@ class KeyInputDialog(BaseDialog):
         salt_label = ttk.Label(frame, text="Salt (16 bytes hex):")
         salt_label.grid(row=2, column=0, sticky=tk.W, pady=2)
         
-        salt_entry = ttk.Entry(frame, width=70, font=("TkFixedFont", 9))
+        salt_entry = ttk.Entry(frame, width=70, font=scale.mono(self))
         salt_entry.grid(row=3, column=0, sticky=tk.EW, pady=(0, 5))
         self.entries[f"{prefix}_salt"] = salt_entry
         
@@ -389,7 +396,7 @@ class DeviceSelectDialog(BaseDialog):
             list_frame,
             selectmode=selectmode,
             yscrollcommand=scrollbar.set,
-            font=("TkFixedFont", 10),
+            font=scale.mono(self),
         )
         self.listbox.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
         scrollbar.configure(command=self.listbox.yview)
@@ -467,7 +474,7 @@ class GroupSelectDialog(BaseDialog):
             list_frame,
             selectmode=tk.BROWSE,
             yscrollcommand=scrollbar.set,
-            font=("TkFixedFont", 10),
+            font=scale.mono(self),
         )
         self.listbox.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
         scrollbar.configure(command=self.listbox.yview)

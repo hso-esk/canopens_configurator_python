@@ -7,7 +7,16 @@
 # This file is licensed as described in the "LICENSE" file
 # included within the root folder of this work.
 
-"""wolfSSL ASCON ctypes wrapper calling the wolfSSL C library directly."""
+"""wolfSSL ASCON wrapper via wolfssl-py, matching the participant's wolfSSL impl."""
+
+"""
+wolfSSL ASCON wrapper using ctypes to call the wolfSSL C library directly.
+This ensures 100% compatibility with the participant's wolfSSL implementation.
+
+Note: The official wolfssl-py library is primarily for TLS/SSL operations and doesn't
+expose low-level crypto functions like ASCON. The implementation uses ctypes to access
+the underlying wolfSSL C library directly.
+"""
 
 import ctypes
 import hmac
@@ -20,8 +29,9 @@ _wolfssl_lib = None
 _wolfssl_paths = [
     # Explicit environment variable override
     *( [Path(os.environ["WOLFSSL_LIB_PATH"])] if "WOLFSSL_LIB_PATH" in os.environ else [] ),
-    # Monolith project build path
+    # The wolfSSL build of the Linux participant this repository is a submodule of, or of the sibling checkout
     Path(__file__).parents[4] / "build" / "external" / "wolfssl" / "libwolfssl.so",
+    Path(__file__).parents[4] / "canopens_participant_linux" / "build" / "external" / "wolfssl" / "libwolfssl.so",
     # Relative to configurator directory (from src/spsec_configurator/core/)
     Path(__file__).parents[3] / "external" / "wolfssl" / "build" / "wolfssl" / "libwolfssl.so",
     Path(__file__).parents[3] / "external" / "wolfssl" / "build" / "wolfssl" / "libwolfssl.so.44",
@@ -46,7 +56,8 @@ for path in _wolfssl_paths:
 if _wolfssl_lib is None:
     raise ImportError(
         "Could not load wolfSSL library with ASCON support. Please ensure wolfSSL is built with ASCON enabled and available.\n"
-        "The wolfSSL library should be at: spsec_participant_linux/build/external/wolfssl/libwolfssl.so\n"
+        "Build canopens_participant_linux with its wolfSSL backend (its build/external/wolfssl/libwolfssl.so has ASCON) "
+        "or point WOLFSSL_LIB_PATH at such a library.\n"
         "Note: System-installed wolfSSL libraries may not have ASCON support compiled in."
     )
 
@@ -185,8 +196,8 @@ def ascon_decrypt(key: bytes, nonce: bytes, associateddata: bytes, ciphertext: b
     if len(nonce) != ASCON_AEAD128_NONCE_SZ:
         raise ValueError(f"Nonce must be {ASCON_AEAD128_NONCE_SZ} bytes, got {len(nonce)}")
     # Tag can be 8 or 16 bytes (comparison applies only to the provided length)
-    if len(tag) > ASCON_AEAD128_TAG_SZ:
-        raise ValueError(f"Tag must be at most {ASCON_AEAD128_TAG_SZ} bytes, got {len(tag)}")
+    if len(tag) not in (8, ASCON_AEAD128_TAG_SZ):
+        raise ValueError(f"Tag must be 8 or {ASCON_AEAD128_TAG_SZ} bytes, got {len(tag)}")
     
     ctx = wc_AsconAEAD128()
     

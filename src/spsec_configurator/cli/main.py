@@ -29,6 +29,7 @@ from ..core.crypto import CryptoAlgorithm
 from ..core.configurator import (
     configurator_init,
     configurator_destroy,
+    configurator_keylog_time,
     configurator_start_session,
     configurator_read_register,
     configurator_write_register,
@@ -50,7 +51,7 @@ def main(argv: list[str] | None = None) -> int:
                    choices=range(len(SESSION_KEY_SELECTORS)),
                    help="Session key: 0=Zero, 1=Provisioning, 2=Integrator "
                         "(default: 0). The Seed key cannot open a session.")
-    p.add_argument("-k", "--keys_file", default="keys.txt")
+    p.add_argument("-k", "--keys_file", "--keys-file", dest="keys_file", default="keys.txt")
     p.add_argument("-l", "--log-level", default="DEBUG")
     p.add_argument("-d", "--tx-delay-us", type=int, default=0)
     p.add_argument("-S", "--start-session", action="store_true")
@@ -73,33 +74,46 @@ def main(argv: list[str] | None = None) -> int:
             if ret < 0:
                 log_error("cli", "Failed to start session: %d", ret)
                 return -1
-            # 50h
-            buf = bytearray(1)
-            ret = configurator_read_register(cfg, args.pid, SPSEC_REG_STATUS, buf, 1)
-            if ret == 0:
-                state = buf[0] & 0x0F
-                alert = 1 if (buf[0] & 0x80) else 0
-                log_info("cli", "SPsec Status (50h): state=0x%02X, alert=%d", state, alert)
-            # 51h
-            buf2 = bytearray(2)
-            ret = configurator_read_register(cfg, args.pid, SPSEC_REG_LAST_SECURITY_EVENT, buf2, 2)
-            if ret == 0:
-                evt = buf2[0] | (buf2[1] << 8)
-                log_info("cli", "Last Security Event (51h): 0x%04X", evt)
-            # 58h
-            core = bytearray(16)
-            ret = configurator_read_register(cfg, args.pid, SPSEC_REG_CORE_VERSION_INFO, core, 16)
-            if ret == 0:
-                s = bytes(core).split(b"\x00", 1)[0].decode(errors="ignore")
-                log_info("cli", "Core Version (58h): %s", s)
-            # 59h
-            m = bytearray(16)
-            ret = configurator_read_register(cfg, args.pid, SPSEC_REG_MAPPING_VERSION_INFO, m, 16)
-            if ret == 0:
-                s2 = bytes(m).split(b"\x00", 1)[0].decode(errors="ignore")
-                log_info("cli", "Mapping Version (59h): %s", s2)
-
-            configurator_terminate_session(cfg, args.pid)
+            failed = 0
+            try:
+                # 50h
+                buf = bytearray(1)
+                ret = configurator_read_register(cfg, args.pid, SPSEC_REG_STATUS, buf, 1)
+                if ret != 0:
+                    failed += 1
+                else:
+                    state = buf[0] & 0x0F
+                    alert = 1 if (buf[0] & 0x80) else 0
+                    log_info("cli", "SPsec Status (50h): state=0x%02X, alert=%d", state, alert)
+                # 51h
+                buf2 = bytearray(2)
+                ret = configurator_read_register(cfg, args.pid, SPSEC_REG_LAST_SECURITY_EVENT, buf2, 2)
+                if ret != 0:
+                    failed += 1
+                else:
+                    evt = buf2[0] | (buf2[1] << 8)
+                    log_info("cli", "Last Security Event (51h): 0x%04X", evt)
+                # 57h
+                core = bytearray(16)
+                ret = configurator_read_register(cfg, args.pid, SPSEC_REG_CORE_VERSION_INFO, core, 16)
+                if ret != 0:
+                    failed += 1
+                else:
+                    s = bytes(core).split(b"\x00", 1)[0].decode(errors="ignore")
+                    log_info("cli", "Core Version (57h): %s", s)
+                # 59h
+                m = bytearray(16)
+                ret = configurator_read_register(cfg, args.pid, SPSEC_REG_MAPPING_VERSION_INFO, m, 16)
+                if ret != 0:
+                    failed += 1
+                else:
+                    s2 = bytes(m).split(b"\x00", 1)[0].decode(errors="ignore")
+                    log_info("cli", "Mapping Version (59h): %s", s2)
+            finally:
+                configurator_terminate_session(cfg, args.pid)
+            if failed:
+                log_error("cli", "%d of 4 register reads failed", failed)
+                return -1
             return 0
 
         if args.start_session or args.hb_monitor:
@@ -118,11 +132,15 @@ def main(argv: list[str] | None = None) -> int:
                 ret = configurator_write_register(cfg, args.pid, SPSEC_REG_SECURE_HEARTBEAT_MONITOR, hb_bytes, 4)
                 if ret < 0:
                     log_error("cli", "Failed to write HB monitor: %d", ret)
+                    configurator_terminate_session(cfg, args.pid)
                     return -1
             configurator_terminate_session(cfg, args.pid)
             return 0
 
-        # Sequential key establishment
+        # Sequential key establishment. Key IDs: one per key, as configurator_init
+        # derives them from the keys (REQ-CFG-006), not one per slot.
+        log_info("cli", "Key IDs of the keys file: Provisioning 0x%08X, Integrator 0x%08X, Seed 0x%08X",
+                 *(cfg.comm_keys.spsec_keys[i].key_id if cfg.comm_keys.spsec_keys[i] else 0 for i in (1, 2, 3)))
         ret = configurator_establish_keys_sequential(
             cfg, args.pid, SESSION_KEY_SELECTORS[args.key],
             provisioning_key=cfg.comm_keys.spsec_keys[1].key if cfg.comm_keys.spsec_keys[1] else None,
@@ -138,6 +156,10 @@ def main(argv: list[str] | None = None) -> int:
         return ret
     finally:
         log_info("cli", "Configurator finished")
+        try:
+            configurator_keylog_time(cfg)   # SPSEC_KEYLOGFILE only: csalt and time for SPSEC_COMM lines
+        except Exception as exc:           # never let the key log break a provisioning run
+            log_error("cli", "key log: time request failed: %s", exc)
         configurator_destroy(cfg)
 
 

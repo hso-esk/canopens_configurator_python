@@ -21,6 +21,7 @@ from ..core.logging_util import configure_logging, log_info, log_error
 from ..core.configurator import configurator_init, configurator_destroy
 from ..core.group_manager import GroupManager, GroupKeys
 from ..core.group_operations import (
+    DISTRIBUTE_ERRORS,
     distribute_group_keys,
     add_device_to_group_with_keys,
     remove_device_from_group,
@@ -34,7 +35,7 @@ from ..core.spsec_definitions import (
     SPSEC_KEY_SELECTOR_PROVISIONING_KEY,
     SPSEC_KEY_SELECTOR_INTEGRATOR_KEY,
 )
-from ..core.keys import generate_key_id
+from ..core.keys import ENCRYPTED_KEY_STORE_HINT, generate_key_id, is_encrypted_key_store, key_id_for
 from ..core.device_discovery import device_is_unprovisioned
 
 # CLI names for key selectors (Seed key cannot open configuration sessions)
@@ -146,9 +147,14 @@ def cmd_distribute_keys(args, group_manager: GroupManager) -> int:
     cfg.tx_delay_us = max(0, int(args.tx_delay_us or 0))
     
     try:
-        ret = distribute_group_keys(cfg, group_manager, args.group_id)
+        codes: dict = {}
+        ret = distribute_group_keys(cfg, group_manager, args.group_id, codes)
         if ret == 0:
             log_info("group_cli", "Successfully distributed keys to group %d", args.group_id)
+        for pid, code in sorted(codes.items()):
+            if code < 0:
+                print(f"  PID {pid}: FAILED (code {code})"
+                      + (f": {DISTRIBUTE_ERRORS[code]}" if code in DISTRIBUTE_ERRORS else ""))
         return ret
     finally:
         configurator_destroy(cfg)
@@ -194,6 +200,32 @@ def cmd_list_members(args, group_manager: GroupManager) -> int:
     return 0
 
 
+def cmd_device_reset(args, group_manager: GroupManager) -> int:
+    """Device Reset (7Dh)"""
+    from ..core.configurator import configurator_device_reset
+    cfg = configurator_init(args.interface, args.keys_file)
+    cfg.tx_delay_us = max(0, int(args.tx_delay_us or 0))
+    try:
+        return configurator_device_reset(cfg, args.pid)
+    finally:
+        configurator_destroy(cfg)
+
+
+def cmd_reset_uncommissioned(args, group_manager: GroupManager) -> int:
+    """Reset to Uncommissioned (7Eh)"""
+    from ..core.configurator import SESSION_ERR_BASE, configurator_reset_uncommissioned
+    cfg = configurator_init(args.interface, args.keys_file)
+    cfg.tx_delay_us = max(0, int(args.tx_delay_us or 0))
+    try:
+        ret = configurator_reset_uncommissioned(cfg, args.pid)
+        if ret == SESSION_ERR_BASE - 0x07:
+            log_error("group_cli", "PID %d refuses Reset to Uncommissioned over the bus (a manufacturer procedure); "
+                      "factory-reset and device-reset erase the Integrator and Seed sets", args.pid)
+        return ret
+    finally:
+        configurator_destroy(cfg)
+
+
 def cmd_factory_reset(args, group_manager: GroupManager) -> int:
     """Factory reset a device"""
     from ..core.configurator import configurator_factory_reset
@@ -232,11 +264,10 @@ def cmd_bootstrap(args, group_manager: GroupManager) -> int:
             log_error("group_cli", "Missing required keys in keys file")
             return -1
         
-        # Read key IDs from file or use defaults
-        integrator_key_id = 1
-        seed_key_id = 2
-        
         cfg = configurator_init(args.interface, args.keys_file)
+        # One Key ID per key (REQ-CFG-006), as configurator_init derives it
+        integrator_key_id = key_id_for(integrator_key)
+        seed_key_id = key_id_for(seed_key)
     else:
         log_error("group_cli", "Keys file required for bootstrapping")
         return -1
@@ -255,7 +286,8 @@ def cmd_bootstrap(args, group_manager: GroupManager) -> int:
             seed_key_id,
         )
         if ret == 0:
-            log_info("group_cli", "Successfully bootstrapped PID %d", args.pid)
+            log_info("group_cli", "Successfully bootstrapped PID %d (Integrator Key ID 0x%08X, Seed Key ID 0x%08X)",
+                     args.pid, integrator_key_id, seed_key_id)
             # Register device
             group_manager.register_device(args.pid)
         return ret
@@ -331,9 +363,9 @@ def cmd_provision_discovered(args, group_manager: GroupManager) -> int:
                 provisioning_key=_key(cfg, 1), provisioning_salt=_salt(cfg, 1),
                 provisioning_key_id=_key_id_of(cfg, 1),
                 integrator_key=_key(cfg, 2), integrator_salt=_salt(cfg, 2),
-                integrator_key_id=args.integrator_key_id,
+                integrator_key_id=args.integrator_key_id if args.integrator_key_id is not None else _key_id_of(cfg, 2),
                 seed_key=_key(cfg, 3), seed_salt=_salt(cfg, 3),
-                seed_key_id=args.seed_key_id,
+                seed_key_id=args.seed_key_id if args.seed_key_id is not None else _key_id_of(cfg, 3),
             )
             if ret == 0:
                 print(f"  PID {pid}: provisioned")
@@ -373,12 +405,16 @@ def cmd_rekey_seed(args, group_manager: GroupManager) -> int:
             log_error("group_cli", "Seed key/salt missing from keys file")
             return -1
 
+        # Default: the Key ID of the key itself (REQ-CFG-006), not a fixed one
+        seed_key_id = args.seed_key_id if args.seed_key_id is not None else cfg.comm_keys.spsec_keys[3].key_id
+        integrator_key_id = (args.integrator_key_id if args.integrator_key_id is not None
+                             else cfg.comm_keys.spsec_keys[2].key_id)
         ret = configurator_establish_keys_sequential(
             cfg, args.pid, SPSEC_KEY_SELECTOR_INTEGRATOR_KEY,
             integrator_key=_key(2), integrator_salt=_salt(2),
-            integrator_key_id=args.integrator_key_id,
+            integrator_key_id=integrator_key_id,
             seed_key=_key(3), seed_salt=_salt(3),
-            seed_key_id=args.seed_key_id,
+            seed_key_id=seed_key_id,
         )
         if ret != 0:
             print(f"  PID {args.pid}: seed rekey FAILED (code {ret})")
@@ -389,14 +425,14 @@ def cmd_rekey_seed(args, group_manager: GroupManager) -> int:
                       "(discover --key zero reports the installed key IDs).")
             return ret
 
-        print(f"  PID {args.pid}: seed key rekeyed (key ID {args.seed_key_id})")
+        print(f"  PID {args.pid}: seed key rekeyed (key ID 0x{seed_key_id:08X})")
         return 0
     finally:
         configurator_destroy(cfg)
 
 
 def cmd_code_update(args, group_manager: GroupManager) -> int:
-    """Read code-update capabilities, and optionally upload an image (90h-92h)."""
+    """Read code-update capabilities, and optionally upload an image (D0h-D2h)."""
     from ..core.code_update import (
         read_code_update_capabilities,
         read_public_auth_key,
@@ -420,7 +456,7 @@ def cmd_code_update(args, group_manager: GroupManager) -> int:
             caps = read_code_update_capabilities(cfg, args.pid)
             if caps is None:
                 return -1
-            print(f"\nPID {args.pid} code update capabilities (90h): 0x{caps.raw:08X}")
+            print(f"\nPID {args.pid} code update capabilities (D0h): 0x{caps.raw:08X}")
             print(f"  update capable      : {'yes' if caps.update_capable else 'no'}")
             print(f"  manufacturer bits   : 0x{caps.manufacturer:02X}")
 
@@ -604,10 +640,10 @@ def cmd_batch_bootstrap(args, group_manager: GroupManager) -> int:
             pids,
             integrator_key,
             integrator_salt,
-            1,  # integrator_key_id
+            key_id_for(integrator_key),
             seed_key,
             seed_salt,
-            2,  # seed_key_id
+            key_id_for(seed_key),
         )
         
         print(f"\nBatch bootstrap results:")
@@ -675,8 +711,20 @@ def main(argv: list[str] | None = None) -> int:
     members_parser.add_argument("group_id", type=int, help="Group ID")
     
     # Factory reset
-    reset_parser = subparsers.add_parser("factory-reset", help="Factory reset a device")
+    reset_parser = subparsers.add_parser(
+        "factory-reset", help="Reset to Default (7Fh, Integrator Key session): at the next start (device-reset) the "
+                              "device erases its Integrator and Seed sets and configuration; the Provisioning set stays")
     reset_parser.add_argument("pid", type=int, help="Participant ID")
+
+    dev_reset_parser = subparsers.add_parser(
+        "device-reset", help="Device Reset (7Dh): restart, activating pending settings")
+    dev_reset_parser.add_argument("pid", type=int, help="Participant ID")
+
+    uncomm_parser = subparsers.add_parser(
+        "reset-uncommissioned",
+        help="Reset to Uncommissioned (7Eh, Provisioning Key session): would erase all key sets, but the SPsec "
+             "participants refuse it over the bus (manufacturer procedure); use factory-reset and device-reset")
+    uncomm_parser.add_argument("pid", type=int, help="Participant ID")
     
     # Bootstrap
     bootstrap_parser = subparsers.add_parser("bootstrap", help="Bootstrap a device")
@@ -690,8 +738,10 @@ def main(argv: list[str] | None = None) -> int:
     prov_parser.add_argument("--start-pid", type=int, default=1, help="Start PID range")
     prov_parser.add_argument("--end-pid", type=int, default=127, help="End PID range")
     prov_parser.add_argument("--timeout", type=float, default=1.0, help="Timeout per device")
-    prov_parser.add_argument("--integrator-key-id", type=int, default=1, help="Integrator Key ID to install")
-    prov_parser.add_argument("--seed-key-id", type=int, default=2, help="Seed Key ID to install")
+    prov_parser.add_argument("--integrator-key-id", type=int, default=None,
+                             help="Integrator Key ID to install (default: derived from the key)")
+    prov_parser.add_argument("--seed-key-id", type=int, default=None,
+                             help="Seed Key ID to install (default: derived from the key)")
     prov_parser.add_argument(
         "--settle-delay", type=float, default=1.0,
         help="Seconds to wait between the scan and provisioning, so the bus "
@@ -709,17 +759,17 @@ def main(argv: list[str] | None = None) -> int:
         help="Install a new Seed key on a provisioned device",
     )
     rekey_parser.add_argument("pid", type=int, help="Target participant ID")
-    rekey_parser.add_argument("--integrator-key-id", type=int, default=1,
-                              help="Integrator Key ID currently installed")
-    rekey_parser.add_argument("--seed-key-id", type=int, default=2,
-                              help="Seed Key ID to install")
+    rekey_parser.add_argument("--integrator-key-id", type=int, default=None,
+                              help="Integrator Key ID currently installed (default: derived from the key)")
+    rekey_parser.add_argument("--seed-key-id", type=int, default=None,
+                              help="Seed Key ID to install (default: derived from the key)")
 
-    # Authenticated code update transport (90h-92h)
+    # Authenticated code update transport (D0h-D2h)
     cu_parser = subparsers.add_parser(
         "code-update",
-        help="Read code-update capabilities (90h/91h) and optionally upload an image (92h)")
+        help="Read code-update capabilities (D0h/91h) and optionally upload an image (D2h)")
     cu_parser.add_argument("pid", type=int, help="Target participant ID")
-    cu_parser.add_argument("--file", help="Image to upload to 92h (omit to just report)")
+    cu_parser.add_argument("--file", help="Image to upload to D2h (omit to just report)")
     cu_parser.add_argument(
         "--key", choices=sorted(_KEY_SELECTOR_BY_NAME), default="integrator",
         help="Key selector for the session (default: integrator)")
@@ -773,6 +823,10 @@ def main(argv: list[str] | None = None) -> int:
         return 1
     
     configure_logging(args.log_level)
+
+    if is_encrypted_key_store(args.keys_file):
+        log_error("group_cli", "%s %s", args.keys_file, ENCRYPTED_KEY_STORE_HINT)
+        return -1
     
     group_manager = GroupManager(args.config_file)
     
@@ -795,6 +849,10 @@ def main(argv: list[str] | None = None) -> int:
         return cmd_list_members(args, group_manager)
     elif args.command == "factory-reset":
         return cmd_factory_reset(args, group_manager)
+    elif args.command == "device-reset":
+        return cmd_device_reset(args, group_manager)
+    elif args.command == "reset-uncommissioned":
+        return cmd_reset_uncommissioned(args, group_manager)
     elif args.command == "bootstrap":
         return cmd_bootstrap(args, group_manager)
     elif args.command == "provision-discovered":

@@ -219,8 +219,9 @@ __marimo__/
 # keys.txt.example (tracked, public test vectors) is the template to copy from.
 keys.txt
 *.enc
+# keys the GUI generated and wrote to devices
+keys_generated_*.txt
 groups_config.json
 # Config history snapshots: copies of groups_config.json, so they carry group
 # key material too.
 *.json.history/
-spsec_data_*

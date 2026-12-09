@@ -45,10 +45,10 @@ class TestBatchOperations(unittest.TestCase):
                 cfg,
                 participant_ids=[120, 121],
                 integrator_key=bytes(32),
-                integrator_salt=bytes(8),
+                integrator_salt=bytes(16),
                 integrator_key_id=1,
                 seed_key=bytes(32),
-                seed_salt=bytes(8),
+                seed_salt=bytes(16),
                 seed_key_id=2,
             )
 

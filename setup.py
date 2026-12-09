@@ -30,6 +30,7 @@ setup(
             "spsec-keys=spsec_configurator.cli.keys_cli:main",
             "spsec-repeat=spsec_configurator.cli.repeat_cli:main",
             "spsec-only-repeat=spsec_configurator.cli.only_repeat_cli:main",
+            "spsec-timesync=spsec_configurator.cli.timesync_cli:main",
         ],
     },
 )

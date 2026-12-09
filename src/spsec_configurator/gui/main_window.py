@@ -13,16 +13,21 @@ from __future__ import annotations
 
 import tkinter as tk
 from tkinter import ttk, messagebox, filedialog
+import os
 from typing import Optional, Dict, Any, List
 import queue
 import secrets
 from datetime import datetime, timezone
+from pathlib import Path
 
+from . import scale
 from .device_panel import DevicePanel, DeviceDisplayInfo
 from .group_panel import GroupPanel, GroupDisplayInfo
 from .operations_panel import OperationsPanel
 from .config_panel import ConfigPanel
-from ..core.keys import generate_key_id
+from ..core.keys import generate_key_id, save_generated_keys
+from ..core.device_discovery import session_key_for_device
+from ..core.group_operations import DISTRIBUTE_ERRORS
 from .dialogs import (
     ConfirmDialog,
     CreateGroupDialog,
@@ -34,9 +39,9 @@ from .workers import (
     WorkerResult,
     WorkerStatus,
     DiscoveryWorker,
-    BootstrapWorker,
     SequentialKeyEstablishmentWorker,
     FactoryResetWorker,
+    BatchFactoryResetWorker,
     KeyDistributionWorker,
     BatchBootstrapWorker,
     ProvisionDiscoveredWorker,
@@ -48,17 +53,71 @@ from ..core.spsec_definitions import (
     SPSEC_STATE_WAITING,
 )
 
+KEY_SELECTOR_NAMES = {
+    SPSEC_KEY_SELECTOR_ZERO_KEY: "Zero",
+    SPSEC_KEY_SELECTOR_PROVISIONING_KEY: "Provisioning",
+    SPSEC_KEY_SELECTOR_INTEGRATOR_KEY: "Integrator",
+}
+
+# configurator_* return codes seen during bootstrap
+BOOTSTRAP_ERRORS = {
+    -1: "session authentication failed (device key does not match the keys file)",
+    -2: "key material missing or invalid in the keys file",
+    -3: "the device rejected a register write (see the participant log)",
+    -6: "no response from the device (timeout)",
+    -8: "session counter mismatch",
+    -9: "no write response from the device (timeout)",
+}
+
+
+def describe_error(code: Optional[int]) -> str:
+    """Reason for a configurator_* or distribute_group_keys return code."""
+    if code in DISTRIBUTE_ERRORS:
+        return DISTRIBUTE_ERRORS[code]
+    return BOOTSTRAP_ERRORS.get(code, "see the log for details")
+
+
+# Shown when no keys file is found. The example file is not taken instead: its
+# keys are published, so a device provisioned with them is open to anyone.
+KEYS_MISSING_TEXT = (
+    "No keys file found at: {path}\n\n"
+    "Please go to Settings > Keys and either:\n"
+    "• Load an existing key store\n"
+    "• Create a new encrypted key store\n"
+    "• Select a plain text keys file\n\n"
+    "keys.txt.example is not used in its place: its keys are public test vectors. "
+    "Copy it to keys.txt only for a test bench."
+)
+
+
+def input_methods(root, env=None) -> bool:
+    """Turn the X input method (XIM, e.g. XMODIFIERS=@im=ibus) off for this Tk, unless SPSEC_GUI_INPUT_METHOD=1.
+
+    With one, Tk opens an input context for every new widget, a round trip to the input method server of up to
+    0.2 s each: the window took some 40 to 60 s to appear and dialogs were slow. Off, dead keys and Compose
+    sequences do not work in this GUI. True: the input method stays on.
+    """
+    env = os.environ if env is None else env
+    if env.get("SPSEC_GUI_INPUT_METHOD", "").strip().lower() in ("1", "yes", "true", "on"):
+        return True
+    try:
+        root.tk.call("tk", "useinputmethods", "-displayof", root, 0)
+    except tk.TclError:  # a Tk without the command: nothing to turn off
+        pass
+    return False
+
 
 class MainWindow(tk.Tk):
     """Top-level window: menu/toolbar, device tree, tabbed group/ops/settings
     panels, and a status bar."""
     
-    def __init__(self):
+    def __init__(self, ui_scale: Optional[float] = None):
         super().__init__()
+        input_methods(self)  # before the first widget: each one would wait for the input method
+        scale.apply(self, ui_scale or scale.default_scale())  # before any widget too: they take the fonts
         
         self.title("SPsec Configurator")
-        self.geometry("1200x800")
-        self.minsize(800, 600)
+        self.minsize(*scale.window_size(self, 800, 600))
         
         # Application state
         self._settings = {
@@ -79,6 +138,7 @@ class MainWindow(tk.Tk):
         self._current_worker: Optional[Any] = None
         self._hb_listener: Optional[Any] = None
         self._update_queue: queue.Queue = queue.Queue()
+        self._pending_bootstrap: List[int] = []
         
         # Create UI
         self._create_menu()
@@ -88,6 +148,13 @@ class MainWindow(tk.Tk):
         
         # Configure styles
         self._configure_styles()
+        
+        # nothing cut off at the side: as wide as the panels ask, if the screen has that much
+        self.update_idletasks()
+        width, height = scale.window_size(self, 1200, 800)
+        width = max(width, min(self.winfo_reqwidth(), int(self.winfo_screenwidth() * 0.95)))
+        height = min(height, int(self.winfo_screenheight() * 0.7))
+        self.geometry(f"{width}x{height}")
         
         # Load initial data
         self.after(100, self._initial_load)
@@ -108,6 +175,7 @@ class MainWindow(tk.Tk):
             if theme in available_themes:
                 style.theme_use(theme)
                 break
+        scale.style(self)
     
     def _create_menu(self) -> None:
         """Create menu bar"""
@@ -151,7 +219,7 @@ class MainWindow(tk.Tk):
             self.toolbar,
             text="●",
             foreground="gray",
-            font=("TkDefaultFont", 14),
+            font=scale.font(self, factor=1.4),
         )
         self.conn_indicator.pack(side=tk.LEFT, padx=(0, 5))
         
@@ -244,6 +312,7 @@ class MainWindow(tk.Tk):
             on_group_delete=self._on_delete_group,
             on_group_distribute_keys=self._on_distribute_keys,
             on_group_verify_keys=self._on_verify_keys,
+            on_group_generate_keys=self._on_generate_group_keys,
             on_member_add=self._on_add_member,
             on_member_remove=self._on_remove_member,
             on_refresh=self._on_refresh,
@@ -262,6 +331,7 @@ class MainWindow(tk.Tk):
             on_batch_bootstrap=self._on_batch_bootstrap,
             on_rekey_seed=self._on_rekey_seed,
             on_provision_discovered=self._on_provision_discovered,
+            on_batch_reset=self._on_batch_reset,
         )
         self.operations_panel.pack(fill=tk.BOTH, expand=True)
         
@@ -324,6 +394,10 @@ class MainWindow(tk.Tk):
                     self._add_discovered_device(update.get("pid"), update.get("info"))
                 elif update_type == "complete":
                     self._on_worker_complete(update.get("result"))
+                elif update_type == "bootstrap_complete":
+                    self._on_bootstrap_complete(update["pid"], update["key_name"], update["result"])
+                elif update_type == "establish_keys":
+                    self._establish_keys_for_devices(sorted(self.device_panel.devices))
                 elif update_type == "batch_bootstrap_complete":
                     self._on_batch_bootstrap_complete(update.get("result"))
                 elif update_type == "error":
@@ -501,26 +575,14 @@ class MainWindow(tk.Tk):
                 else:
                     log_error("gui", "Failed to re-export keys")
         
-        # Check if keys file exists; fall back to example file if default keys.txt is missing
-        if not keys_file or not Path(keys_file).exists():
-            for cand in ["keys.txt", "keys.txt.example", "../keys.txt.example", "../keys.txt"]:
-                if Path(cand).exists():
-                    keys_file = str(Path(cand).resolve())
-                    self._settings["keys_file"] = keys_file
-                    break
+        # A missing keys file is an error, never a reason to take the example
+        # file: its keys are public.
         if not keys_file or not Path(keys_file).exists():
             if optional:
                 log_debug("gui", "Keys file not set or missing, but optional for this operation")
                 return None
             log_error("gui", "Keys file not found: %s", keys_file)
-            messagebox.showerror(
-                "Keys Not Found",
-                f"Keys file not found: {keys_file}\n\n"
-                "Please go to Settings > Keys and either:\n"
-                "• Load an existing key store\n"
-                "• Create a new encrypted key store\n"
-                "• Import keys from a plain text file"
-            )
+            messagebox.showerror("Keys Not Found", KEYS_MISSING_TEXT.format(path=keys_file))
             return None
         
         # Check if it's an encrypted file being used directly (error)
@@ -537,6 +599,16 @@ class MainWindow(tk.Tk):
         log_info("gui", "Using plain text keys file: %s", keys_file)
         return keys_file
     
+    def _show_keys_error(self, title: str) -> None:
+        """Why _load_keys_dict found no keys: no keys file, or one without them."""
+        keys_file = self._settings.get("keys_file")
+        if not self._key_store and (not keys_file or not Path(keys_file).exists()):
+            show_error(self, title, KEYS_MISSING_TEXT.format(path=keys_file))
+        else:
+            show_error(self, title,
+                       "Failed to load keys: the key store or keys file has no Integrator and Seed "
+                       "keys and salts. Please load a key store or keys file in Settings.")
+
     def _load_keys_dict(self) -> "dict | None":
         """Load keys from key store or plain text file. Returns dict or None."""
         try:
@@ -549,15 +621,11 @@ class MainWindow(tk.Tk):
             provisioning_salt = self.config_panel.get_key("provisioning_salt")
             
             if not all([integrator_key, integrator_salt, seed_key, seed_salt]):
-                # Fall back to direct file loading
+                # Fall back to direct file loading (the configured file only)
                 from spsec_configurator.core.keys import load_kv_hex_file
                 keys_file = self._settings["keys_file"]
                 if not keys_file or not Path(keys_file).exists():
-                    for cand in ["keys.txt", "keys.txt.example", "../keys.txt.example", "../keys.txt"]:
-                        if Path(cand).exists():
-                            keys_file = str(Path(cand).resolve())
-                            self._settings["keys_file"] = keys_file
-                            break
+                    return None
                 integrator_key = load_kv_hex_file(keys_file, "integrator_key")
                 integrator_salt = load_kv_hex_file(keys_file, "integrator_salt")
                 seed_key = load_kv_hex_file(keys_file, "seed_key")
@@ -590,6 +658,7 @@ class MainWindow(tk.Tk):
     def _on_interface_change(self, event: tk.Event) -> None:
         """Handle interface selection change"""
         self._settings["interface"] = self.interface_var.get()
+        self.config_panel.set_interface(self._settings["interface"])
         # Restart heartbeat listener on new interface
         if self._hb_listener:
             self._hb_listener.cancel()
@@ -627,6 +696,7 @@ class MainWindow(tk.Tk):
             self._settings["discovery_start_pid"] = start_pid
             self._settings["discovery_end_pid"] = end_pid
             self._settings["discovery_timeout"] = timeout
+            self.config_panel.set_discovery_range(start_pid, end_pid, timeout)
         except ValueError:
             # Fallback to settings if empty or invalid
             start_pid = self._settings["discovery_start_pid"]
@@ -655,12 +725,9 @@ class MainWindow(tk.Tk):
                 "type": "complete",
                 "result": result,
             })
-            
-            # If key establishment is enabled, establish keys for discovered devices
+            # Key establishment must start from the main thread, after "complete".
             if self._settings.get("establish_keys_after_discovery", False):
-                discovered_pids = list(self.device_panel.devices.keys())
-                if discovered_pids:
-                    self._establish_keys_for_devices(discovered_pids)
+                self._update_queue.put({"type": "establish_keys"})
         
         def on_error(message: str):
             self._update_queue.put({
@@ -679,117 +746,15 @@ class MainWindow(tk.Tk):
             on_error=on_error,
             on_device_found=on_device_found,
         )
-        self._current_worker.start()
+        self._start_current_worker()
     
     def _establish_keys_for_devices(self, pids: List[int]) -> None:
-        """Establish keys for a list of devices after discovery"""
-        if not pids:
-            return
-        
-        # Load keys
-        keys = self._load_keys_dict()
-        if keys is None:
-            show_error(self, "Key Establishment Failed", 
-                      "Failed to load keys. Please load a key store or keys file in Settings.")
-            return
-        
-        # Get initial key selector for establishment
-        initial_key_selector = self._settings.get("establish_initial_key", 1)
-        keys["initial_key_selector"] = initial_key_selector
-        
-        # Get usable keys file
-        worker_keys_file = self._get_usable_keys_file()
-        if worker_keys_file is None:
-            return
-        
-        self._set_status(f"Establishing keys for {len(pids)} device(s)...")
-        self._show_progress(True)
-        
-        def on_progress(progress: float, message: str):
-            self._update_queue.put({
-                "type": "progress",
-                "progress": progress,
-                "message": message,
-            })
-        
-        def on_complete(result: WorkerResult):
-            self._update_queue.put({
-                "type": "complete",
-                "result": result,
-            })
-        
-        def on_error(message: str):
-            self._update_queue.put({
-                "type": "error",
-                "message": message,
-            })
-        
-        # Establish keys sequentially for each device.
-        total = len(pids)
-        for i, pid in enumerate(pids):
-            if self._current_worker and self._current_worker.is_alive():
-                # Wait for previous operation
-                self._current_worker.join()
-            
-            progress = (i + 1) / total
-            self._update_progress(progress, f"Establishing keys for device {pid}...")
-            
-            # Extract provisioning keys if starting from Zero
-            provisioning_key = keys.get("provisioning_key")
-            provisioning_salt = keys.get("provisioning_salt")
-            provisioning_key_id = keys.get("provisioning_key_id")
-            
-            dev = self.device_panel.devices.get(pid) if hasattr(self, "device_panel") else None
-            has_prov = (dev and dev.provisioning_key_id not in (None, 0x00000000, 0xFFFFFFFF))
-            has_int = (dev and dev.integrator_key_id not in (None, 0x00000000, 0xFFFFFFFF))
-            pid_key_selector = initial_key_selector
-            if initial_key_selector == 1 or initial_key_selector is None:
-                if has_int:
-                    pid_key_selector = SPSEC_KEY_SELECTOR_INTEGRATOR_KEY
-                elif has_prov:
-                    pid_key_selector = SPSEC_KEY_SELECTOR_PROVISIONING_KEY
-                else:
-                    pid_key_selector = SPSEC_KEY_SELECTOR_ZERO_KEY
-            
-            def make_device_on_complete(target_pid):
-                def _doc(res):
-                    if res.status == WorkerStatus.COMPLETED and res.result == 0:
-                        if hasattr(self, "device_panel") and target_pid in self.device_panel.devices:
-                            d = self.device_panel.devices[target_pid]
-                            if keys.get("integrator_key_id") is not None:
-                                d.integrator_key_id = keys["integrator_key_id"]
-                            if keys.get("seed_key_id") is not None:
-                                d.seed_key_id = keys["seed_key_id"]
-                            d.status = SPSEC_STATE_WAITING
-                            self.device_panel.add_device(d)
-                        if self._group_manager:
-                            self._group_manager.register_device(target_pid)
-                    on_complete(res)
-                return _doc
-
-            self._current_worker = SequentialKeyEstablishmentWorker(
-                interface=self._settings["interface"],
-                keys_file=worker_keys_file,
-                participant_id=pid,
-                initial_key_selector=pid_key_selector,
-                integrator_key=keys["integrator_key"],
-                integrator_salt=keys["integrator_salt"],
-                integrator_key_id=keys["integrator_key_id"],
-                seed_key=keys["seed_key"],
-                seed_salt=keys["seed_salt"],
-                seed_key_id=keys["seed_key_id"],
-                provisioning_key=provisioning_key,
-                provisioning_salt=provisioning_salt,
-                provisioning_key_id=provisioning_key_id,
-                on_progress=on_progress,
-                on_complete=make_device_on_complete(pid),
-                on_error=on_error,
-            )
-            self._current_worker.start()
-            self._current_worker.join()  # Wait for completion
-        
-        self._show_progress(False)
-        self._set_status(f"Key establishment completed for {len(pids)} device(s)")
+        """Bootstrap each discovered device in turn, from the initial session key
+        of the settings (auto: from the installed keys); _on_bootstrap_complete
+        starts the next one."""
+        if pids:
+            self._pending_bootstrap = list(pids[1:])
+            self._on_bootstrap_with_keys(pids[0], self._establish_options())
     
     def _add_discovered_device(self, pid: int, info: dict) -> None:
         """Add a discovered device to the panel"""
@@ -807,6 +772,7 @@ class MainWindow(tk.Tk):
             reachable=True,
             last_seen=datetime.now(timezone.utc).strftime("%H:%M:%S"),
             last_heartbeat=info.get("last_heartbeat"),
+            groups=info.get("groups"),
         )
         self.device_panel.add_device(device)
         self._update_counts()
@@ -826,21 +792,90 @@ class MainWindow(tk.Tk):
                 last_security_event=info.get("last_security_event"),
             )
     
+    def _start_current_worker(self) -> None:
+        """Start self._current_worker with the TX delay of the settings."""
+        self._current_worker.tx_delay_us = int(self._settings.get("tx_delay_us") or 0)
+        self._current_worker.start()
+
+    def _keep_generated_keys(self, keys: dict) -> bool:
+        """Save keys the GUI generated before they are written to a device.
+
+        The device can only be managed later with them, so they go to a new
+        keys file next to the group configuration, completed with the sets of
+        the current keys file that the operation uses as they are (for
+        example the Provisioning Key that opens the session). False: not
+        saved, and the operation must not run."""
+        if not keys.get("generated"):
+            return True
+        values, key_ids = {}, {}
+        for prefix in ("provisioning", "integrator", "seed"):
+            if keys.get(f"{prefix}_key") is not None:
+                values[f"{prefix}_key"] = keys[f"{prefix}_key"]
+                values[f"{prefix}_salt"] = keys[f"{prefix}_salt"]
+                if keys.get(f"{prefix}_key_id") is not None:
+                    key_ids[prefix] = keys[f"{prefix}_key_id"]
+            else:
+                for name in (f"{prefix}_key", f"{prefix}_salt"):
+                    value = self.config_panel.get_key(name)
+                    if value is not None:
+                        values[name] = value
+        directory = Path(self._settings.get("config_file") or "groups_config.json").resolve().parent
+        try:
+            path = save_generated_keys(directory, values, key_ids)
+        except OSError as e:
+            show_error(self, "Generated Keys Not Saved",
+                       f"The generated keys could not be saved in {directory}: {e}\n\n"
+                       "Nothing was written to the devices.")
+            return False
+        self._set_status(f"Generated keys saved to {path}")
+        show_info(self, "Generated Keys Saved",
+                  f"The generated keys are saved in:\n{path}\n\n"
+                  "The devices written now can only be managed with these keys. Keep this file "
+                  "(or import it into an encrypted key store) and select it under Settings > Keys "
+                  "for later operations on these devices.")
+        return True
+
+    def _establish_options(self) -> Optional[dict]:
+        """Keys option for "Establish keys after discovery": the initial session
+        key chosen in the settings, or None for the installed keys (auto)."""
+        selector = self._settings.get("establish_initial_key")
+        return {"initial_key_selector": selector} if selector else None
+
     def _on_worker_complete(self, result: WorkerResult) -> None:
         """Handle worker completion"""
         self._show_progress(False)
         self._current_worker = None
         
         if result.status == WorkerStatus.COMPLETED:
-            if isinstance(result.result, int) and result.result < 0:
-                self._set_status(f"Operation failed with error: {result.result}")
-                show_error(self, "Operation Failed", f"Operation failed with error code {result.result}")
+            data = result.result
+            if isinstance(data, int) and data < 0:
+                self._set_status(f"Operation failed with error: {data}")
+                show_error(self, "Operation Failed", f"Operation failed with error code {data}")
                 return
-            self._set_status("Operation completed successfully")
+            if isinstance(data, dict) and (data.get("failed") or (data.get("result_code") or 0) < 0):
+                # A per-device result: anything but all devices done is a failure.
+                self._refresh_groups()
+                self._update_counts()
+                failed_pids = data.get("failed_pids") or []
+                errors = data.get("errors") or {}
+                lines = [f"PID {pid}: {describe_error(errors.get(pid))}"
+                         + (f" (error {errors[pid]})" if pid in errors else "")
+                         for pid in failed_pids]
+                if not lines:
+                    lines = [f"error {data.get('result_code')}: {describe_error(data.get('result_code'))}"]
+                total = data.get("total", len(failed_pids))
+                self._set_status(f"Operation failed for {len(failed_pids)} of {total} device(s)"
+                                 + (f" (PIDs: {failed_pids})" if failed_pids else ""))
+                show_error(self, "Operation Failed",
+                           f"{len(failed_pids)} of {total} device(s) failed:\n" + "\n".join(lines))
+                return
+            if isinstance(data, dict) and "successful" in data:
+                self._set_status(f"Operation completed: {data['successful']} of {data.get('total', 0)} device(s)"
+                                 + (f", {data['skipped']} skipped" if data.get("skipped") else ""))
+            else:
+                self._set_status("Operation completed successfully")
             self._refresh_groups()
             self._update_counts()
-            if hasattr(self, "device_panel"):
-                self.device_panel._refresh_tree()
         elif result.status == WorkerStatus.CANCELLED:
             self._set_status("Operation cancelled")
         elif result.status == WorkerStatus.FAILED:
@@ -962,9 +997,7 @@ class MainWindow(tk.Tk):
         if keys is None or "integrator_key" not in keys:
             loaded = self._load_keys_dict()
             if loaded is None:
-                show_error(self, "Provision Discovered",
-                           "Failed to load keys. Load a key store or keys file "
-                           "in Settings.")
+                self._show_keys_error("Provision Discovered")
                 return
             if keys:
                 loaded.update(keys)
@@ -972,6 +1005,8 @@ class MainWindow(tk.Tk):
 
         worker_keys_file = self._get_usable_keys_file()
         if worker_keys_file is None:
+            return
+        if not self._keep_generated_keys(keys):
             return
 
         self._set_status(f"Scanning PIDs {min(pids)}-{max(pids)}...")
@@ -1006,7 +1041,17 @@ class MainWindow(tk.Tk):
             on_complete=on_complete,
             on_error=on_error,
         )
-        self._current_worker.start()
+        self._start_current_worker()
+
+    def _auto_key_selector(self, pid: int) -> Optional[int]:
+        """Session key for bootstrapping pid, from its discovered key IDs:
+        Integrator (rekey Seed) > Provisioning > Zero (fresh device). None for
+        a device not discovered yet: the worker then reads the Key IDs in a
+        Device Claim Token session (readable at any time) and decides."""
+        dev = self.device_panel.devices.get(pid)
+        if dev is None:
+            return None
+        return session_key_for_device(dev)
 
     def _on_bootstrap_with_keys(self, pid: int, keys: Optional[dict]) -> None:
         """Bootstrap a device with specific keys"""
@@ -1018,14 +1063,22 @@ class MainWindow(tk.Tk):
             # Load keys from key store or plain text
             loaded_keys = self._load_keys_dict()
             if loaded_keys is None:
-                show_error(self, "Bootstrap Failed", 
-                          "Failed to load keys. Please load a key store or keys file in Settings.")
+                self._show_keys_error("Bootstrap Failed")
                 return
             if keys is not None:
                 loaded_keys.update(keys)
             keys = loaded_keys
         
-        self._set_status(f"Bootstrapping device {pid}...")
+        worker_keys_file = self._get_usable_keys_file()
+        if worker_keys_file is None:
+            return
+        if not self._keep_generated_keys(keys):
+            return
+
+        initial_key_selector = keys.get("initial_key_selector") or self._auto_key_selector(pid)
+        key_name = KEY_SELECTOR_NAMES.get(initial_key_selector, "installed" if initial_key_selector is None else str(initial_key_selector))
+
+        self._set_status(f"Bootstrapping device {pid} ({key_name} key session)...")
         self._show_progress(True)
         
         def on_progress(progress: float, message: str):
@@ -1035,20 +1088,12 @@ class MainWindow(tk.Tk):
                 "message": message,
             })
         
+        # Runs on the worker thread: only queue, never touch Tk here.
         def on_complete(result: WorkerResult):
-            if result.status == WorkerStatus.COMPLETED and result.result == 0:
-                if hasattr(self, "device_panel") and pid in self.device_panel.devices:
-                    dev = self.device_panel.devices[pid]
-                    if keys.get("integrator_key_id") is not None:
-                        dev.integrator_key_id = keys["integrator_key_id"]
-                    if keys.get("seed_key_id") is not None:
-                        dev.seed_key_id = keys["seed_key_id"]
-                    dev.status = SPSEC_STATE_WAITING
-                    self.device_panel.add_device(dev)
-                if self._group_manager:
-                    self._group_manager.register_device(pid)
             self._update_queue.put({
-                "type": "complete",
+                "type": "bootstrap_complete",
+                "pid": pid,
+                "key_name": key_name,
                 "result": result,
             })
         
@@ -1058,67 +1103,69 @@ class MainWindow(tk.Tk):
                 "message": message,
             })
         
-        # Determine starting key selector based on device state if not explicitly specified
-        initial_key_selector = keys.get("initial_key_selector")
-        if initial_key_selector is None:
-            dev = self.device_panel.devices.get(pid) if hasattr(self, "device_panel") else None
-            has_prov = (dev and dev.provisioning_key_id not in (None, 0x00000000, 0xFFFFFFFF))
-            has_int = (dev and dev.integrator_key_id not in (None, 0x00000000, 0xFFFFFFFF))
-            if has_int:
-                initial_key_selector = SPSEC_KEY_SELECTOR_INTEGRATOR_KEY
-            elif has_prov:
-                initial_key_selector = SPSEC_KEY_SELECTOR_PROVISIONING_KEY
-            else:
-                initial_key_selector = SPSEC_KEY_SELECTOR_ZERO_KEY
-        # Get usable keys file for worker
-        worker_keys_file = self._get_usable_keys_file()
-        if worker_keys_file is None:
-            self._show_progress(False)
-            return
-        
-        # Use SequentialKeyEstablishmentWorker if initial_key_selector is specified
-        # (1=Zero, 15=Provisioning, 14=Integrator, 13=Seed)
-        if initial_key_selector is not None:
-            # Extract provisioning keys if starting from Zero
-            provisioning_key = keys.get("provisioning_key")
-            provisioning_salt = keys.get("provisioning_salt")
-            provisioning_key_id = keys.get("provisioning_key_id")
-            
-            self._current_worker = SequentialKeyEstablishmentWorker(
-                interface=self._settings["interface"],
-                keys_file=worker_keys_file,
-                participant_id=pid,
-                initial_key_selector=initial_key_selector,
-                integrator_key=keys["integrator_key"],
-                integrator_salt=keys["integrator_salt"],
-                integrator_key_id=keys["integrator_key_id"],
-                seed_key=keys["seed_key"],
-                seed_salt=keys["seed_salt"],
-                seed_key_id=keys["seed_key_id"],
-                provisioning_key=provisioning_key,
-                provisioning_salt=provisioning_salt,
-                provisioning_key_id=provisioning_key_id,
-                on_progress=on_progress,
-                on_complete=on_complete,
-                on_error=on_error,
-            )
+        self._current_worker = SequentialKeyEstablishmentWorker(
+            interface=self._settings["interface"],
+            keys_file=worker_keys_file,
+            participant_id=pid,
+            initial_key_selector=initial_key_selector,
+            integrator_key=keys["integrator_key"],
+            integrator_salt=keys["integrator_salt"],
+            integrator_key_id=keys["integrator_key_id"],
+            seed_key=keys["seed_key"],
+            seed_salt=keys["seed_salt"],
+            seed_key_id=keys["seed_key_id"],
+            provisioning_key=keys.get("provisioning_key"),
+            provisioning_salt=keys.get("provisioning_salt"),
+            provisioning_key_id=keys.get("provisioning_key_id"),
+            on_progress=on_progress,
+            on_complete=on_complete,
+            on_error=on_error,
+        )
+        self._start_current_worker()
+
+    def _on_bootstrap_complete(self, pid: int, key_name: str, result: WorkerResult) -> None:
+        """Main-thread handler: refresh the device row or report the failure."""
+        self._show_progress(False)
+        self._current_worker = None
+        info = result.result
+
+        if result.status == WorkerStatus.COMPLETED and isinstance(info, dict):
+            old = self.device_panel.devices.get(pid)
+            merged = dict(vars(old)) if old else {}
+            merged.update({k: v for k, v in info.items() if v is not None})
+            # Status read in-session is always CONFIGURATION; after the session
+            # the device waits for time sync. Heartbeats refresh it from here.
+            merged["status"] = SPSEC_STATE_WAITING
+            self._add_discovered_device(pid, merged)
+            self._refresh_groups()
+            dev = self.device_panel.devices[pid]
+            fmt = lambda k: f"0x{k:08X}" if k is not None else "?"
+            self._set_status(f"Bootstrapped PID {pid} via {key_name} key: "
+                             f"Integrator {fmt(dev.integrator_key_id)}, Seed {fmt(dev.seed_key_id)}")
+            if not info:
+                show_error(self, "Bootstrap: Read-back Failed",
+                           f"Keys were written to PID {pid}, but its state could not be read "
+                           "back with the new Integrator key. Re-run discovery to verify.")
+        elif result.status == WorkerStatus.COMPLETED and info == 0:
+            # Nothing to write (the device already holds every key set): a successful no-op.
+            self._set_status(f"Bootstrap of PID {pid}: nothing to write, the device already holds all keys")
+        elif result.status == WorkerStatus.COMPLETED:
+            reason = BOOTSTRAP_ERRORS.get(info, "see the log for details")
+            self._set_status(f"Bootstrap of PID {pid} failed ({info}): {reason}")
+            show_error(self, "Bootstrap Failed",
+                       f"Bootstrap of PID {pid} via a {key_name} key session failed "
+                       f"(error {info}): {reason}.")
+        elif result.status == WorkerStatus.CANCELLED:
+            self._set_status("Bootstrap cancelled")
         else:
-            # Use old BootstrapWorker for backward compatibility
-            self._current_worker = BootstrapWorker(
-                interface=self._settings["interface"],
-                keys_file=worker_keys_file,
-                participant_id=pid,
-                integrator_key=keys["integrator_key"],
-                integrator_salt=keys["integrator_salt"],
-                integrator_key_id=keys["integrator_key_id"],
-                seed_key=keys["seed_key"],
-                seed_salt=keys["seed_salt"],
-                seed_key_id=keys["seed_key_id"],
-                on_progress=on_progress,
-                on_complete=on_complete,
-                on_error=on_error,
-            )
-        self._current_worker.start()
+            self._set_status(f"Bootstrap of PID {pid} failed: {result.error}")
+            show_error(self, "Bootstrap Failed", result.error or "Unknown error")
+
+        # Continue an establish-after-discovery run, if any.
+        if self._pending_bootstrap and result.status != WorkerStatus.CANCELLED:
+            self._on_bootstrap_with_keys(self._pending_bootstrap.pop(0), self._establish_options())
+        else:
+            self._pending_bootstrap = []
     
     def _on_device_reset(self, pid: int) -> None:
         """Factory reset a device"""
@@ -1130,7 +1177,7 @@ class MainWindow(tk.Tk):
             self,
             title="Factory Reset",
             message=f"Factory reset device PID {pid}?",
-            detail="This will delete ALL cryptographic keys from the device.",
+            detail="This erases the Integrator and Seed keys and the configuration (the Provisioning key stays).",
             warning=True,
         )
         
@@ -1173,8 +1220,85 @@ class MainWindow(tk.Tk):
             on_complete=on_complete,
             on_error=on_error,
         )
-        self._current_worker.start()
+        self._start_current_worker()
     
+    def _on_batch_reset(self, pids: List[int]) -> None:
+        """Factory reset several devices in one worker (the panel has confirmed)."""
+        if self._current_worker and self._current_worker.is_alive():
+            messagebox.showwarning("Busy", "An operation is already in progress")
+            return
+        if not pids:
+            return
+        worker_keys_file = self._get_usable_keys_file()
+        if worker_keys_file is None:
+            return
+
+        self._set_status(f"Resetting {len(pids)} device(s)...")
+        self._show_progress(True)
+
+        def on_progress(progress: float, message: str):
+            self._update_queue.put({"type": "progress", "progress": progress, "message": message})
+
+        def on_complete(result: WorkerResult):
+            self._update_queue.put({"type": "complete", "result": result})
+
+        def on_error(message: str):
+            self._update_queue.put({"type": "error", "message": message})
+
+        self._current_worker = BatchFactoryResetWorker(
+            interface=self._settings["interface"],
+            keys_file=worker_keys_file,
+            participant_ids=list(pids),
+            on_progress=on_progress,
+            on_complete=on_complete,
+            on_error=on_error,
+        )
+        self._start_current_worker()
+
+    def _on_generate_group_keys(self, group_id: int) -> None:
+        """Generate keys for a group. A group without keys gets a full set. A
+        group with keys keeps its Integrator Key and gets a new Seed set: the
+        members hold that Integrator Key (write-once, ADR 0009), and Distribute
+        Keys writes the new Seed set in a session on it."""
+        from ..core.group_manager import GroupKeys
+
+        group = self._group_manager.get_group(group_id)
+        if not group:
+            return
+        old = group.group_keys
+        if old is None:
+            keys = GroupKeys(
+                integrator_key=secrets.token_bytes(32),
+                integrator_salt=secrets.token_bytes(16),
+                integrator_key_id=generate_key_id(),
+                seed_key=secrets.token_bytes(32),
+                seed_salt=secrets.token_bytes(16),
+                seed_key_id=generate_key_id(),
+            )
+            done = f"Generated keys for group {group_id}"
+        else:
+            if not ConfirmDialog(
+                self,
+                title="Generate New Keys",
+                message=f"Replace the Seed Key of group '{group.name}'?",
+                detail="The Integrator Key stays (the members hold it, and it cannot be rewritten). "
+                       "The members keep the old Seed Key until you run Distribute Keys.",
+                warning=True,
+            ).show():
+                return
+            keys = GroupKeys(
+                integrator_key=old.integrator_key,
+                integrator_salt=old.integrator_salt,
+                integrator_key_id=old.integrator_key_id,
+                seed_key=secrets.token_bytes(32),
+                seed_salt=secrets.token_bytes(16),
+                seed_key_id=generate_key_id(),
+            )
+            done = f"New Seed Key for group {group_id}: run Distribute Keys to write it to the members"
+        self._group_manager.set_group_keys(group_id, keys)
+        self._refresh_groups()
+        self._set_status(done)
+
     def _on_device_add_to_group(self, pid: int) -> None:
         """Add device to a group"""
         groups = [(g.group_id, g.name, len(g.member_pids)) 
@@ -1273,7 +1397,7 @@ class MainWindow(tk.Tk):
             on_complete=on_complete,
             on_error=on_error,
         )
-        self._current_worker.start()
+        self._start_current_worker()
     
     def _on_verify_keys(self, group_id: int) -> None:
         """Verify keys for group members"""
@@ -1293,8 +1417,7 @@ class MainWindow(tk.Tk):
             # Load keys from key store or plain text
             loaded_keys = self._load_keys_dict()
             if loaded_keys is None:
-                show_error(self, "Batch Bootstrap Failed",
-                          "Failed to load keys. Please load a key store or keys file in Settings.")
+                self._show_keys_error("Batch Bootstrap Failed")
                 return
             if keys is not None:
                 loaded_keys.update(keys)
@@ -1302,6 +1425,8 @@ class MainWindow(tk.Tk):
 
         worker_keys_file = self._get_usable_keys_file()
         if worker_keys_file is None:
+            return
+        if not self._keep_generated_keys(keys):
             return
 
         self._set_status(f"Batch bootstrapping {len(pids)} devices...")
@@ -1341,12 +1466,21 @@ class MainWindow(tk.Tk):
             on_complete=on_complete,
             on_error=on_error,
         )
-        self._current_worker.start()
+        self._start_current_worker()
     
     def _on_settings_change(self, settings: dict) -> None:
         """Handle settings change"""
+        old_interface = self._settings.get("interface")
         self._settings.update(settings)
-        self.interface_var.set(settings.get("interface", "vcan0"))
+        self.interface_var.set(self._settings["interface"])
+        # The toolbar shows the same range and timeout, and Discover reads them there.
+        self.toolbar_start_pid_var.set(str(self._settings["discovery_start_pid"]))
+        self.toolbar_end_pid_var.set(str(self._settings["discovery_end_pid"]))
+        self.toolbar_timeout_var.set(str(self._settings["discovery_timeout"]))
+        if self._settings["interface"] != old_interface and self._hb_listener:
+            self._hb_listener.cancel()
+            self._hb_listener = None
+            self._start_heartbeat_listener()
         
         # Reload group manager if config file changed
         if "config_file" in settings:

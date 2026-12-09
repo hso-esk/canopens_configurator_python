@@ -80,6 +80,13 @@ def import_configuration(
             data = json.load(f)
         
         if not merge:
+            # Validate every group first: a bad file must not wipe the existing groups.
+            try:
+                for group_data in data.get("groups", []):
+                    Group.from_dict(group_data)
+            except Exception as e:
+                log_error("config_import_export", "Import file has an invalid group, nothing imported: %s", e)
+                return False
             # Clear existing groups (but keep devices for reference)
             for group in list(group_manager.list_groups()):
                 group_manager.delete_group(group.group_id)
@@ -114,11 +121,13 @@ def import_configuration(
         for device_data in data.get("devices", []):
             try:
                 device = DeviceInfo.from_dict(device_data)
-                group_manager.register_device(
-                    device.participant_id,
-                    device_type=device.device_type,
-                    firmware_version=device.firmware_version,
-                )
+                # Everything the export holds, Key IDs and status included;
+                # register_device keeps a known value the file leaves empty.
+                fields = {k: v for k, v in device.to_dict().items()
+                          if k not in ("participant_id", "groups", "last_seen")}
+                registered = group_manager.register_device(device.participant_id, **fields)
+                if device_data.get("last_seen"):
+                    registered.last_seen = device.last_seen
                 # Update groups if specified
                 if device.groups:
                     for group_id in device.groups:
@@ -128,6 +137,7 @@ def import_configuration(
             except Exception as e:
                 log_error("config_import_export", "Failed to import device: %s", e)
         
+        group_manager._save_config()
         log_info("config_import_export", "Imported configuration from %s (%d groups, %d devices)",
                 filepath, imported_groups, imported_devices)
         return True

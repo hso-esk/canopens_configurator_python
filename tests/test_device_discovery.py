@@ -18,9 +18,14 @@ from spsec_configurator.core.device_discovery import (
     discover_device,
     scan_network,
     discover_and_register,
+    select_session_key,
+    session_key_for_device,
 )
 from spsec_configurator.core.group_manager import GroupManager
 from spsec_configurator.core.spsec_definitions import (
+    SPSEC_KEY_SELECTOR_ZERO_KEY,
+    SPSEC_KEY_SELECTOR_PROVISIONING_KEY,
+    SPSEC_KEY_SELECTOR_INTEGRATOR_KEY,
     SPSEC_REG_STATUS,
     SPSEC_REG_LAST_SECURITY_EVENT,
     SPSEC_REG_CORE_VERSION_INFO,
@@ -95,13 +100,13 @@ class TestDiscoverDevice(unittest.TestCase):
         with patch("spsec_configurator.core.device_discovery.configurator_start_session", return_value=0), \
              patch("spsec_configurator.core.device_discovery.configurator_read_register", side_effect=mock_read), \
              patch("spsec_configurator.core.device_discovery.configurator_terminate_session", return_value=0):
-            dev = discover_device(cfg, 120, timeout_seconds=1.0)
-
+            # Zero Key discovery: status and security events not readable
+            dev = discover_device(cfg, 120, timeout_seconds=1.0, key_selector=SPSEC_KEY_SELECTOR_ZERO_KEY)
             self.assertIsNotNone(dev)
             self.assertTrue(dev.reachable)
             self.assertEqual(dev.participant_id, 120)
-            self.assertEqual(dev.status, 0x04)
-            self.assertEqual(dev.last_security_event, 0x1234)
+            self.assertIsNone(dev.status)
+            self.assertIsNone(dev.last_security_event)
             self.assertEqual(dev.core_version, "0.34")
             self.assertEqual(dev.mapping_version, "302-1.40")
             self.assertEqual(dev.device_identification, "TestDev/1")
@@ -109,6 +114,12 @@ class TestDiscoverDevice(unittest.TestCase):
             self.assertEqual(dev.provisioning_key_id, 0x11111111)
             self.assertEqual(dev.integrator_key_id, 0x22222222)
             self.assertEqual(dev.seed_key_id, 0x33333333)
+
+            # Authenticated key discovery: status and security events readable
+            dev_auth = discover_device(cfg, 120, timeout_seconds=1.0, key_selector=SPSEC_KEY_SELECTOR_INTEGRATOR_KEY)
+            self.assertIsNotNone(dev_auth)
+            self.assertEqual(dev_auth.status, 0x04)
+            self.assertEqual(dev_auth.last_security_event, 0x1234)
 
     def test_scan_network(self):
         cfg = MagicMock()
@@ -118,6 +129,57 @@ class TestDiscoverDevice(unittest.TestCase):
             found = scan_network(cfg, pid_range=range(120, 122), timeout_per_device=0.1)
             self.assertEqual(len(found), 1)
             self.assertEqual(found[0].participant_id, 120)
+
+
+class TestSessionKeySelection(unittest.TestCase):
+    """ADR 0009: the session key follows the installed keys. A Provisioning
+    Key session is refused once an Integrator Key is set, so the Configurator
+    reads the Key IDs in a Device Claim Token session and opens the session of
+    the highest installed key."""
+
+    def test_fresh_device_uses_device_claim_token(self):
+        dev = DiscoveredDevice(participant_id=120, provisioning_key_id=0xFFFFFFFF,
+                               integrator_key_id=0xFFFFFFFF)
+        self.assertEqual(session_key_for_device(dev), SPSEC_KEY_SELECTOR_ZERO_KEY)
+
+    def test_provisioned_device_uses_provisioning_key(self):
+        dev = DiscoveredDevice(participant_id=120, provisioning_key_id=0x1001,
+                               integrator_key_id=0xFFFFFFFF)
+        self.assertEqual(session_key_for_device(dev), SPSEC_KEY_SELECTOR_PROVISIONING_KEY)
+
+    def test_integrated_device_uses_integrator_key_never_provisioning(self):
+        dev = DiscoveredDevice(participant_id=120, provisioning_key_id=0x1001,
+                               integrator_key_id=0x2001, seed_key_id=0x3001)
+        self.assertEqual(session_key_for_device(dev), SPSEC_KEY_SELECTOR_INTEGRATOR_KEY)
+
+    def test_unreadable_ids_fall_back_to_device_claim_token(self):
+        self.assertEqual(session_key_for_device(None), SPSEC_KEY_SELECTOR_ZERO_KEY)
+
+    def test_select_session_key_reads_ids_with_device_claim_token(self):
+        cfg = MagicMock()
+        dev = DiscoveredDevice(participant_id=120, provisioning_key_id=0x1001,
+                               integrator_key_id=0x2001)
+        with patch("spsec_configurator.core.device_discovery.discover_device",
+                   return_value=dev) as probe:
+            self.assertEqual(select_session_key(cfg, 120, 1.0), SPSEC_KEY_SELECTOR_INTEGRATOR_KEY)
+        probe.assert_called_once_with(cfg, 120, 1.0, SPSEC_KEY_SELECTOR_ZERO_KEY)
+
+    def test_select_session_key_operating_node_refuses_device_claim_token(self):
+        dev = DiscoveredDevice(participant_id=120)
+        with patch("spsec_configurator.core.device_discovery.discover_device",
+                   side_effect=[None, dev]) as probe:
+            self.assertEqual(select_session_key(MagicMock(), 120, 1.0), SPSEC_KEY_SELECTOR_INTEGRATOR_KEY)
+        self.assertEqual(probe.call_count, 2)
+
+    def test_select_session_key_operating_node_without_integrator_key(self):
+        dev = DiscoveredDevice(participant_id=120)
+        with patch("spsec_configurator.core.device_discovery.discover_device",
+                   side_effect=[None, None, dev]):
+            self.assertEqual(select_session_key(MagicMock(), 120, 1.0), SPSEC_KEY_SELECTOR_PROVISIONING_KEY)
+
+    def test_select_session_key_unreachable_device(self):
+        with patch("spsec_configurator.core.device_discovery.discover_device", return_value=None):
+            self.assertEqual(select_session_key(MagicMock(), 120, 0.1), SPSEC_KEY_SELECTOR_ZERO_KEY)
 
 
 if __name__ == "__main__":

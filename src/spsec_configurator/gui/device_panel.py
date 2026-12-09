@@ -16,6 +16,7 @@ from tkinter import ttk
 from typing import Optional, Callable, List, Dict, Any
 from dataclasses import dataclass
 
+from . import scale
 from ..core.spsec_definitions import (
     SPSEC_STATE_WAITING,
     SPSEC_STATE_SECURE,
@@ -143,7 +144,7 @@ class DevicePanel(ttk.Frame):
         toolbar = ttk.Frame(list_frame)
         toolbar.pack(fill=tk.X, pady=(0, 5))
         
-        ttk.Label(toolbar, text="Devices", font=("TkDefaultFont", 11, "bold")).pack(side=tk.LEFT)
+        ttk.Label(toolbar, text="Devices", font=scale.font(self, "bold", 1.15)).pack(side=tk.LEFT)
         
         refresh_btn = ttk.Button(
             toolbar,
@@ -159,7 +160,7 @@ class DevicePanel(ttk.Frame):
         
         self.tree = ttk.Treeview(
             tree_frame,
-            columns=("status", "version", "groups"),
+            columns=("status", "device_id", "version", "int_key_id", "groups"),
             show="tree headings",
             selectmode="browse",
         )
@@ -167,14 +168,17 @@ class DevicePanel(ttk.Frame):
         # Configure columns
         self.tree.heading("#0", text="Device")
         self.tree.heading("status", text="Status")
+        self.tree.heading("device_id", text="Device ID")
         self.tree.heading("version", text="Version")
+        self.tree.heading("int_key_id", text="Int Key ID")
         self.tree.heading("groups", text="Groups")
         
-        self.tree.column("#0", width=120, minwidth=80)
-        self.tree.column("status", width=80, minwidth=60)
-        self.tree.column("version", width=100, minwidth=80)
-        self.tree.column("groups", width=80, minwidth=60)
-        
+        self.tree.column("#0", width=scale.px(80), minwidth=scale.px(60))
+        self.tree.column("status", width=scale.px(80), minwidth=scale.px(60))
+        self.tree.column("device_id", width=scale.px(160), minwidth=scale.px(100))
+        self.tree.column("version", width=scale.px(80), minwidth=scale.px(60))
+        self.tree.column("int_key_id", width=scale.px(90), minwidth=scale.px(70))
+        self.tree.column("groups", width=scale.px(70), minwidth=scale.px(50))
         # Scrollbar
         scrollbar = ttk.Scrollbar(tree_frame, orient=tk.VERTICAL, command=self.tree.yview)
         self.tree.configure(yscrollcommand=scrollbar.set)
@@ -202,7 +206,7 @@ class DevicePanel(ttk.Frame):
         self.details_title = ttk.Label(
             header,
             text="No device selected",
-            font=("TkDefaultFont", 12, "bold"),
+            font=scale.font(self, "bold", 1.25),
         )
         self.details_title.pack(anchor=tk.W)
         
@@ -500,13 +504,29 @@ class DevicePanel(ttk.Frame):
             device = self.devices[pid]
             
             # Determine status display
-            if device.reachable:
+            if device.status is not None:
+                state_names = {0: "Not set", 1: "Waiting", 2: "Secure", 3: "Warning", 4: "Config", 5: "Shutdown"}
+                status_state = device.status & 0x0F
+                status = f"● {state_names.get(status_state, 'Online')}"
+            elif device.reachable:
                 status = "● Online"
             else:
                 status = "○ Offline"
             
+            # Device ID display
+            dev_id = device.device_identification or "-"
+            
             # Version display
             version = device.core_version or device.firmware_version or "-"
+            
+            # Key ID display
+            def fmt_key(key_id):
+                if key_id is None:
+                    return "-"
+                if key_id == 0 or key_id == 0xFFFFFFFF:
+                    return "Not set"
+                return f"0x{key_id:08X}"
+            int_key = fmt_key(device.integrator_key_id)
             
             # Groups display
             groups = ", ".join(map(str, device.groups)) if device.groups else "-"
@@ -517,7 +537,7 @@ class DevicePanel(ttk.Frame):
                 tk.END,
                 iid=item_id,
                 text=f"PID {pid}",
-                values=(status, version, groups),
+                values=(status, dev_id, version, int_key, groups),
             )
         
         # Restore selection

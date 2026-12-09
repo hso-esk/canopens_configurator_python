@@ -11,23 +11,96 @@
 
 from __future__ import annotations
 
-from typing import List, Optional
+from typing import Dict, List, Optional
 
 from .configurator import (
     Configurator,
     configurator_bootstrap_device,
+    configurator_establish_keys_sequential,
     configurator_factory_reset,
     configurator_start_session,
     configurator_terminate_session,
     configurator_read_register,
 )
+from .device_discovery import discover_device
 from .group_manager import GroupManager, Group, GroupKeys
 from .logging_util import log_info, log_error
-from .spsec_definitions import KEY_LEN, SALT_LEN, SPSEC_KEY_SELECTOR_INTEGRATOR_KEY, SPSEC_REG_INTEGRATOR_KEY_ID, SPSEC_REG_SEED_KEY_ID, SESSION_TIMEOUT_S
+from .spsec_definitions import KEY_LEN, SALT_LEN, SPSEC_KEY_SELECTOR_INTEGRATOR_KEY, SPSEC_KEY_SELECTOR_ZERO_KEY, SPSEC_REG_INTEGRATOR_KEY_ID, SPSEC_REG_SEED_KEY_ID, SESSION_TIMEOUT_S
+
+# distribute_group_keys: why a member was not written
+NO_PROVISIONING_KEY = -10      # factory-fresh: nothing opens the session that writes the Integrator set
+OTHER_INTEGRATOR_KEY = -11     # holds an Integrator Key that is not the group's
+
+DISTRIBUTE_ERRORS = {
+    NO_PROVISIONING_KEY: "the device has no Provisioning Key yet (factory-fresh): provision it first "
+                         "(Bootstrap or Provision discovered from the Device Claim Token, in a trusted environment)",
+    OTHER_INTEGRATOR_KEY: "the device holds a different Integrator Key: it is write-once, so the device needs "
+                          "Reset to Default (7Fh) before it can take the group's keys",
+}
+
+# Wait for a Device Claim Token handshake: an operating member refuses it.
+KEY_ID_READ_TIMEOUT_S = 2.0
 
 
-def distribute_group_keys(cfg: Configurator, group_manager: GroupManager, group_id: int) -> int:
-    """Bootstrap-provision group_id's stored keys onto every member."""
+def _key_id_is_set(key_id: Optional[int]) -> bool:
+    return key_id not in (None, 0x00000000, 0xFFFFFFFF)
+
+
+def provision_member_with_group_keys(cfg: Configurator, pid: int, keys: GroupKeys) -> int:
+    """Write the group's keys to one member, in the session the installed keys
+    allow (ADR 0009). The Key IDs are read first in a Device Claim Token session:
+
+    - the group's Integrator Key installed: write the Seed set in an Integrator
+      Key session. This also finishes a member that got the Integrator set but
+      not the Seed set, and rotates the Seed Key;
+    - a Provisioning Key and no Integrator Key: Integrator set in a
+      Provisioning Key session, then Seed set (configurator_bootstrap_device);
+    - no Provisioning Key (factory-fresh): NO_PROVISIONING_KEY, nothing is
+      written. The ladder from the Device Claim Token would send the
+      Provisioning Key over the bus, where every listener learns it and every
+      key written after it (ADR 0010), so it is left to an explicit Bootstrap
+      or Provision discovered, which warn about it;
+    - another Integrator Key: OTHER_INTEGRATOR_KEY, nothing is written.
+
+    A member that refuses the Device Claim Token handshake is operating
+    (Secure or Warning), so it holds an Integrator Key: the Seed set is
+    written in a session on the group's Integrator Key."""
+    device = discover_device(cfg, pid, KEY_ID_READ_TIMEOUT_S, SPSEC_KEY_SELECTOR_ZERO_KEY)
+    if device is not None and _key_id_is_set(device.integrator_key_id) \
+            and device.integrator_key_id != keys.integrator_key_id:
+        log_error("group_operations", "PID %d holds Integrator Key ID 0x%08X, the group's is 0x%08X",
+                  pid, device.integrator_key_id, keys.integrator_key_id)
+        return OTHER_INTEGRATOR_KEY
+    if device is None or _key_id_is_set(device.integrator_key_id):
+        log_info("group_operations", "PID %d: writing the Seed set in an Integrator Key session", pid)
+        return configurator_establish_keys_sequential(
+            cfg, pid, SPSEC_KEY_SELECTOR_INTEGRATOR_KEY,
+            integrator_key=keys.integrator_key,
+            integrator_salt=keys.integrator_salt,
+            integrator_key_id=keys.integrator_key_id,
+            seed_key=keys.seed_key,
+            seed_salt=keys.seed_salt,
+            seed_key_id=keys.seed_key_id,
+        )
+    if not _key_id_is_set(device.provisioning_key_id):
+        log_error("group_operations", "PID %d has no Provisioning Key: not writing the group's keys", pid)
+        return NO_PROVISIONING_KEY
+    return configurator_bootstrap_device(
+        cfg,
+        pid,
+        keys.integrator_key,
+        keys.integrator_salt,
+        keys.integrator_key_id,
+        keys.seed_key,
+        keys.seed_salt,
+        keys.seed_key_id,
+    )
+
+
+def distribute_group_keys(cfg: Configurator, group_manager: GroupManager, group_id: int,
+                          results: Optional[Dict[int, int]] = None) -> int:
+    """Write group_id's stored keys to every member (provision_member_with_group_keys).
+    results, if given, receives each member's return code (0: written)."""
     group = group_manager.get_group(group_id)
     if not group:
         log_error("group_operations", "Group %d does not exist", group_id)
@@ -48,19 +121,11 @@ def distribute_group_keys(cfg: Configurator, group_manager: GroupManager, group_
     
     for pid in group.member_pids:
         log_info("group_operations", "Provisioning keys to PID %d...", pid)
-        
-        # Use bootstrap function to provision all keys at once
-        ret = configurator_bootstrap_device(
-            cfg,
-            pid,
-            keys.integrator_key,
-            keys.integrator_salt,
-            keys.integrator_key_id,
-            keys.seed_key,
-            keys.seed_salt,
-            keys.seed_key_id,
-        )
-        
+
+        ret = provision_member_with_group_keys(cfg, pid, keys)
+        if results is not None:
+            results[pid] = ret
+
         if ret < 0:
             log_error("group_operations", "Failed to provision keys to PID %d: %d", pid, ret)
             failed_pids.append(pid)
@@ -236,7 +301,10 @@ def remove_device_from_group(
                 log_error("group_operations", "Failed to re-key surviving members of group %d: %d", group_id, ret)
                 return ret
         else:
-            # Rotate Seed key on each survivor via Integrator Key session
+            # Rotate Seed key on each survivor via Integrator Key session; a failing survivor
+            # does not stop the others, so the group is not left half-way unreported.
+            stale_pids: List[int] = []
+            first_err = 0
             for pid in surviving_pids:
                 ret = configurator_establish_keys_sequential(
                     cfg,
@@ -251,7 +319,12 @@ def remove_device_from_group(
                 )
                 if ret < 0:
                     log_error("group_operations", "Failed to re-key surviving PID %d in group %d: %d", pid, group_id, ret)
-                    return ret
+                    stale_pids.append(pid)
+                    first_err = first_err or ret
+
+            if len(stale_pids) == len(surviving_pids):
+                # Nobody took the new Seed key: the stored keys still describe the group.
+                return first_err
 
             new_keys = GroupKeys(
                 integrator_key=integrator_key,
@@ -262,6 +335,12 @@ def remove_device_from_group(
                 seed_key_id=new_seed_key_id,
             )
             group_manager.set_group_keys(group_id, new_keys)
+            if stale_pids:
+                log_error("group_operations",
+                          "Group %d re-keyed only partly: PIDs %s still hold the old Seed key "
+                          "(stored keys are the new ones; re-run distribute-keys once they are reachable)",
+                          group_id, stale_pids)
+                return first_err
         log_info("group_operations", "Successfully re-keyed %d surviving members of group %d", len(surviving_pids), group_id)
 
     log_info("group_operations", "Successfully removed PID %d from group %d", participant_id, group_id)
@@ -341,7 +420,9 @@ def update_group_keys(
     ack_timeout_s: float = 10.0,
     revert_on_timeout: bool = True,
 ) -> int:
-    """Distribute new keys to members and verify acknowledgment within timeout."""
+    """Distribute new_keys to every member; a write succeeding doesn't mean
+    the member is running on it yet, so wait for ack_timeout_s and revert on
+    timeout (unless disabled) to avoid a silently split group."""
     import time
 
     group = group_manager.get_group(group_id)
@@ -383,7 +464,8 @@ def update_group_keys(
                           "Reverting group %d to the previous key set", group_id)
                 group_manager.set_group_keys(group_id, old_keys)
                 if old_keys is not None:
-                    # Revert acknowledged members on timeout to prevent split group state.
+                    # Best effort: members that took the new keys must be put back or the group stays split;
+                    # members that never acknowledged are presumably still on the old keys.
                     revert_ret = distribute_group_keys(cfg, group_manager, group_id)
                     if revert_ret < 0:
                         log_error(

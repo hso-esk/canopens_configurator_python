@@ -16,6 +16,8 @@ from tkinter import ttk, messagebox
 from typing import Optional, Callable, List, Dict, Any
 from dataclasses import dataclass
 
+from . import scale
+
 
 @dataclass
 class GroupDisplayInfo:
@@ -44,6 +46,7 @@ class GroupPanel(ttk.Frame):
         on_group_delete: Optional[Callable[[int], None]] = None,
         on_group_distribute_keys: Optional[Callable[[int], None]] = None,
         on_group_verify_keys: Optional[Callable[[int], None]] = None,
+        on_group_generate_keys: Optional[Callable[[int], None]] = None,
         on_member_add: Optional[Callable[[int], None]] = None,
         on_member_remove: Optional[Callable[[int, int], None]] = None,
         on_refresh: Optional[Callable[[], None]] = None,
@@ -55,6 +58,7 @@ class GroupPanel(ttk.Frame):
         self.on_group_delete = on_group_delete
         self.on_group_distribute_keys = on_group_distribute_keys
         self.on_group_verify_keys = on_group_verify_keys
+        self.on_group_generate_keys = on_group_generate_keys
         self.on_member_add = on_member_add
         self.on_member_remove = on_member_remove
         self.on_refresh = on_refresh
@@ -79,7 +83,7 @@ class GroupPanel(ttk.Frame):
         toolbar = ttk.Frame(list_frame)
         toolbar.pack(fill=tk.X, pady=(0, 5))
         
-        ttk.Label(toolbar, text="Groups", font=("TkDefaultFont", 11, "bold")).pack(side=tk.LEFT)
+        ttk.Label(toolbar, text="Groups", font=scale.font(self, "bold", 1.15)).pack(side=tk.LEFT)
         
         # Toolbar buttons
         btn_frame = ttk.Frame(toolbar)
@@ -121,9 +125,9 @@ class GroupPanel(ttk.Frame):
         self.group_tree.heading("members", text="Members")
         self.group_tree.heading("keys", text="Keys")
         
-        self.group_tree.column("#0", width=150, minwidth=100)
-        self.group_tree.column("members", width=70, minwidth=50)
-        self.group_tree.column("keys", width=60, minwidth=40)
+        self.group_tree.column("#0", width=scale.px(150), minwidth=scale.px(100))
+        self.group_tree.column("members", width=scale.px(70), minwidth=scale.px(50))
+        self.group_tree.column("keys", width=scale.px(60), minwidth=scale.px(40))
         
         scrollbar = ttk.Scrollbar(tree_frame, orient=tk.VERTICAL, command=self.group_tree.yview)
         self.group_tree.configure(yscrollcommand=scrollbar.set)
@@ -149,7 +153,7 @@ class GroupPanel(ttk.Frame):
         self.details_title = ttk.Label(
             header,
             text="No group selected",
-            font=("TkDefaultFont", 12, "bold"),
+            font=scale.font(self, "bold", 1.25),
         )
         self.details_title.pack(anchor=tk.W)
         
@@ -242,8 +246,8 @@ class GroupPanel(ttk.Frame):
         self.members_tree.heading("device", text="Device (PID)")
         self.members_tree.heading("status", text="Status")
         
-        self.members_tree.column("device", width=150)
-        self.members_tree.column("status", width=100)
+        self.members_tree.column("device", width=scale.px(150))
+        self.members_tree.column("status", width=scale.px(100))
         
         scrollbar = ttk.Scrollbar(list_frame, orient=tk.VERTICAL, command=self.members_tree.yview)
         self.members_tree.configure(yscrollcommand=scrollbar.set)
@@ -390,9 +394,8 @@ class GroupPanel(ttk.Frame):
     
     def _on_generate_keys_click(self) -> None:
         """Handle generate keys button"""
-        if self.selected_group_id:
-            # This will be handled by the main window
-            pass
+        if self.selected_group_id and self.on_group_generate_keys:
+            self.on_group_generate_keys(self.selected_group_id)
     
     def _on_distribute_keys_click(self) -> None:
         """Handle distribute keys button"""

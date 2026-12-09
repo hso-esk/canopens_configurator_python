@@ -20,8 +20,19 @@ from spsec_configurator.core.group_operations import (
     update_group_keys,
     remove_device_from_group,
 )
+from spsec_configurator.core.device_discovery import DiscoveredDevice
 from spsec_configurator.core.keys import generate_key_id
 from spsec_configurator.core.spsec_definitions import KEY_LEN, SALT_LEN
+
+
+def _patch_members_hold_provisioning_key_only(test: unittest.TestCase) -> None:
+    """distribute_group_keys reads each member's Key IDs first: here every member
+    has a Provisioning Key and nothing else, so it is bootstrapped."""
+    patcher = patch("spsec_configurator.core.group_operations.discover_device",
+                    side_effect=lambda cfg, pid, timeout, selector:
+                    DiscoveredDevice(participant_id=pid, provisioning_key_id=7, reachable=True))
+    patcher.start()
+    test.addCleanup(patcher.stop)
 
 
 class TestGenerateKeyId(unittest.TestCase):
@@ -72,6 +83,7 @@ class TestUpdateGroupKeys(unittest.TestCase):
         self.temp_dir = tempfile.TemporaryDirectory()
         self.config_file = f"{self.temp_dir.name}/config.json"
         self.group_manager = GroupManager(self.config_file)
+        _patch_members_hold_provisioning_key_only(self)
 
     def tearDown(self):
         """Clean up temporary directory."""
@@ -235,6 +247,7 @@ class TestRemoveDeviceRekeySurvivors(unittest.TestCase):
         self.temp_dir = tempfile.TemporaryDirectory()
         self.config_file = f"{self.temp_dir.name}/config.json"
         self.group_manager = GroupManager(self.config_file)
+        _patch_members_hold_provisioning_key_only(self)
 
     def tearDown(self):
         """Clean up temporary directory."""
@@ -282,7 +295,7 @@ class TestRemoveDeviceRekeySurvivors(unittest.TestCase):
         group_after = self.group_manager.get_group(3)
         self.assertNotIn(301, group_after.member_pids, "PID 301 should be removed from group")
 
-        # Surviving nodes (300, 302) re-keyed; removed node 301 is not bootstrapped.
+        # Survivors (300, 302) are re-keyed (recorded_pids); PID 301 must not appear in bootstrap calls.
         self.assertIn(300, recorded_pids, "Survivor PID 300 should receive new keys")
         self.assertIn(302, recorded_pids, "Survivor PID 302 should receive new keys")
 

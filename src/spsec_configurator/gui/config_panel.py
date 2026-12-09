@@ -16,6 +16,8 @@ from tkinter import ttk, filedialog, messagebox, simpledialog
 from typing import Optional, Callable, List
 from pathlib import Path
 
+from . import scale
+
 
 class PasswordDialog(tk.Toplevel):
     """Dialog for password entry"""
@@ -30,15 +32,18 @@ class PasswordDialog(tk.Toplevel):
         self.grab_set()
         
         # Center on parent
-        self.geometry("350x180" if confirm else "350x130")
+        width, height = scale.window_size(self, 350, 180 if confirm else 130)
+        self.geometry(f"{width}x{height}")
         self.resizable(False, False)
         
         self._create_widgets()
         
         # Center
         self.update_idletasks()
-        x = parent.winfo_rootx() + (parent.winfo_width() - 350) // 2
-        y = parent.winfo_rooty() + (parent.winfo_height() - 150) // 2
+        width, height = max(width, self.winfo_reqwidth()), max(height, self.winfo_reqheight())
+        self.geometry(f"{width}x{height}")
+        x = parent.winfo_rootx() + (parent.winfo_width() - width) // 2
+        y = parent.winfo_rooty() + (parent.winfo_height() - height) // 2
         self.geometry(f"+{x}+{y}")
         
         self.password_entry.focus_set()
@@ -93,6 +98,11 @@ class PasswordDialog(tk.Toplevel):
 
 class ConfigPanel(ttk.Frame):
     """Application settings: CAN interfaces, key management, config import/export."""
+
+    AUTO_KEY_TEXT = "Auto (installed keys)"
+    # What import_configuration does without merge
+    IMPORT_WARNING = ("⚠ Importing without merge replaces all existing groups. Devices are kept: "
+                      "those in the file are added or updated from it.")
     
     def __init__(
         self,
@@ -120,7 +130,7 @@ class ConfigPanel(ttk.Frame):
             "discovery_end_pid": 127,
             "discovery_key": 1,  # 1=Zero, 15=Provisioning, 14=Integrator (Seed cannot open a session)
             "establish_keys_after_discovery": False,
-            "establish_initial_key": 15,  # Default to Provisioning
+            "establish_initial_key": None,  # None: from the installed keys (auto)
         }
         
         self._key_store = None
@@ -462,7 +472,7 @@ class ConfigPanel(ttk.Frame):
         key_help = ttk.Label(
             key_frame,
             text="Select which key to use when scanning for devices",
-            font=("", 8),
+            font=scale.font(self, factor=0.9),
             foreground="gray",
         )
         key_help.pack(anchor=tk.W, pady=(5, 0))
@@ -482,7 +492,7 @@ class ConfigPanel(ttk.Frame):
         establish_help = ttk.Label(
             establish_frame,
             text="If enabled, keys will be written to discovered devices using sequential key establishment",
-            font=("", 8),
+            font=scale.font(self, factor=0.9),
             foreground="gray",
         )
         establish_help.pack(anchor=tk.W, pady=(5, 0))
@@ -493,11 +503,11 @@ class ConfigPanel(ttk.Frame):
         
         ttk.Label(establish_key_row, text="Initial session key:").pack(side=tk.LEFT)
         
-        self.establish_initial_key_var = tk.StringVar(value="Zero (1)")
+        self.establish_initial_key_var = tk.StringVar(value=self.AUTO_KEY_TEXT)
         self.establish_initial_key_combo = ttk.Combobox(
             establish_key_row,
             textvariable=self.establish_initial_key_var,
-            values=["Zero (1)", "Provisioning (15)", "Integrator (14)"],
+            values=[self.AUTO_KEY_TEXT, "Zero (1)", "Provisioning (15)", "Integrator (14)"],
             state="readonly",
             width=18,
         )
@@ -506,7 +516,7 @@ class ConfigPanel(ttk.Frame):
         establish_key_help = ttk.Label(
             establish_frame,
             text="Each subsequent key will be written in a new session using the previously written key",
-            font=("", 8),
+            font=scale.font(self, factor=0.9),
             foreground="gray",
         )
         establish_key_help.pack(anchor=tk.W, pady=(5, 0))
@@ -530,7 +540,7 @@ class ConfigPanel(ttk.Frame):
         export_desc = ttk.Label(
             export_frame,
             text="Export all groups and device registry to a file.",
-            wraplength=400,
+            wraplength=scale.px(400),
         )
         export_desc.pack(anchor=tk.W, pady=(0, 10))
         
@@ -548,7 +558,7 @@ class ConfigPanel(ttk.Frame):
         import_desc = ttk.Label(
             import_frame,
             text="Import groups and device registry from a file.",
-            wraplength=400,
+            wraplength=scale.px(400),
         )
         import_desc.pack(anchor=tk.W, pady=(0, 10))
         
@@ -570,7 +580,7 @@ class ConfigPanel(ttk.Frame):
         # Warning
         warning_label = ttk.Label(
             parent,
-            text="⚠ Importing without merge will replace all existing groups and devices.",
+            text=self.IMPORT_WARNING,
             foreground="orange",
         )
         warning_label.pack(anchor=tk.W, pady=(10, 0))
@@ -780,22 +790,22 @@ class ConfigPanel(ttk.Frame):
         # Create view dialog
         dialog = tk.Toplevel(self)
         dialog.title("Key Store Contents")
-        dialog.geometry("500x400")
+        dialog.geometry("%dx%d" % scale.window_size(dialog, 500, 400))
         dialog.transient(self)
         
         main = ttk.Frame(dialog, padding=10)
         main.pack(fill=tk.BOTH, expand=True)
         
         ttk.Label(main, text=f"Profile: {self._key_store.active_profile}",
-                  font=("TkDefaultFont", 10, "bold")).pack(anchor=tk.W)
+                  font=scale.font(self, "bold")).pack(anchor=tk.W)
         ttk.Label(main, text=f"Keys: {len(keys)}").pack(anchor=tk.W, pady=(0, 10))
         
         # Key list
         tree = ttk.Treeview(main, columns=("type", "size"), show="headings")
         tree.heading("type", text="Type")
         tree.heading("size", text="Size")
-        tree.column("type", width=100)
-        tree.column("size", width=80)
+        tree.column("type", width=scale.px(100))
+        tree.column("size", width=scale.px(80))
         
         for key_name in sorted(keys):
             info = self._key_store.get_key_info(key_name)
@@ -1029,16 +1039,19 @@ class ConfigPanel(ttk.Frame):
             "establish_initial_key": self._get_establish_initial_key_value(),
         }
     
-    def _get_establish_initial_key_value(self) -> int:
-        """Get the establishment initial key selector value from combo box"""
+    def _get_establish_initial_key_value(self) -> Optional[int]:
+        """Get the establishment initial key selector value from combo box
+        (None: decided per device from its installed keys)"""
         key_text = self.establish_initial_key_var.get()
+        if key_text == self.AUTO_KEY_TEXT:
+            return None
         if "1)" in key_text or "Zero" in key_text:
             return 1
         elif "15" in key_text or "Provisioning" in key_text:
             return 15
         elif "14" in key_text or "Integrator" in key_text:
             return 14
-        return 15  # Default to provisioning
+        return None  # auto
     
     def _get_discovery_key_value(self) -> int:
         """Get the discovery key selector value from combo box"""
@@ -1095,14 +1108,27 @@ class ConfigPanel(ttk.Frame):
         
         # Set key establishment options
         self.establish_keys_var.set(settings.get("establish_keys_after_discovery", False))
-        establish_initial_key = settings.get("establish_initial_key", 1)
-        self.establish_initial_key_var.set(key_map.get(establish_initial_key, "Zero (1)"))
+        establish_initial_key = settings.get("establish_initial_key")
+        self.establish_initial_key_var.set(key_map.get(establish_initial_key, self.AUTO_KEY_TEXT))
         
         if settings.get("keys_encrypted", False):
             self.key_type_var.set("encrypted")
         else:
             self.key_type_var.set("plain")
     
+    def set_interface(self, interface: str) -> None:
+        """Take the interface chosen in the toolbar, so that Apply keeps it."""
+        self._settings["interface"] = interface
+        self.interface_var.set(interface)
+
+    def set_discovery_range(self, start_pid: int, end_pid: int, timeout: float) -> None:
+        """Take the PID range and timeout of the toolbar, so that Apply keeps them."""
+        self._settings.update({"discovery_start_pid": start_pid, "discovery_end_pid": end_pid,
+                               "discovery_timeout": timeout})
+        self.start_pid_var.set(str(start_pid))
+        self.end_pid_var.set(str(end_pid))
+        self.timeout_var.set(str(timeout))
+
     def set_interface_status(self, connected: bool, message: str = "") -> None:
         """Set interface connection status"""
         if connected:
@@ -1125,6 +1151,10 @@ class ConfigPanel(ttk.Frame):
         if self._key_store:
             return self._key_store.get_key(name)
         else:
-            # Fall back to plain text
+            from pathlib import Path
             from ..core.keys import load_kv_hex_file
-            return load_kv_hex_file(self.keys_file_var.get(), name)
+            path = self.keys_file_var.get()
+            # The configured file only: never the example file, whose keys are public.
+            if not path or not Path(path).exists():
+                return None
+            return load_kv_hex_file(path, name)

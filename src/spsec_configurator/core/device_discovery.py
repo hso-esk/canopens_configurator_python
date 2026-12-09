@@ -90,17 +90,18 @@ def discover_device(
         return None
 
     try:
-        # Read status register (0x50)
-        data = _read_reg_bytes(SPSEC_REG_STATUS, 1)
-        if data is not None:
-            device.status = data[0]
+        # Read status register (0x50) only under authenticated sessions
+        if key_selector != SPSEC_KEY_SELECTOR_ZERO_KEY:
+            data = _read_reg_bytes(SPSEC_REG_STATUS, 1)
+            if data is not None:
+                device.status = data[0]
+        # Read last security event (0x51) only under authenticated sessions
+        if key_selector != SPSEC_KEY_SELECTOR_ZERO_KEY:
+            data = _read_reg_bytes(SPSEC_REG_LAST_SECURITY_EVENT, 2)
+            if data is not None:
+                device.last_security_event = struct.unpack("<H", data)[0]
 
-        # Read last security event (0x51)
-        data = _read_reg_bytes(SPSEC_REG_LAST_SECURITY_EVENT, 2)
-        if data is not None:
-            device.last_security_event = struct.unpack("<H", data)[0]
-
-        # Read core version info (0x58)
+        # Read core version info (0x57, the SPsec firmware version)
         data = _read_reg_bytes(SPSEC_REG_CORE_VERSION_INFO, 16)
         if data is not None:
             try:
@@ -236,3 +237,38 @@ def device_is_unprovisioned(device) -> bool:
         return False
     int_id = device.integrator_key_id
     return int_id is None or int_id in (0x00000000, 0xFFFFFFFF)
+
+
+def _key_id_is_set(key_id: Optional[int]) -> bool:
+    return key_id not in (None, 0x00000000, 0xFFFFFFFF)
+
+
+def session_key_for_device(device) -> int:
+    """Key whose session a Configurator opens next, from the installed Key IDs
+    (ADR 0009): Integrator Key if installed (a Provisioning Key session is
+    then refused), else Provisioning Key, else the Device Claim Token."""
+    if device is not None and _key_id_is_set(device.integrator_key_id):
+        return SPSEC_KEY_SELECTOR_INTEGRATOR_KEY
+    if device is not None and _key_id_is_set(device.provisioning_key_id):
+        return SPSEC_KEY_SELECTOR_PROVISIONING_KEY
+    return SPSEC_KEY_SELECTOR_ZERO_KEY
+
+
+def select_session_key(
+    cfg: Configurator,
+    participant_id: int,
+    timeout_seconds: float = 2.0,
+) -> int:
+    """Read the installed Key IDs in a Device Claim Token session (Key IDs are
+    readable there) and return the key for the next session. A node that is
+    Secure or Warning refuses Device Claim Token sessions, so the Integrator
+    Key and then the Provisioning Key are tried; the Device Claim Token is the
+    fallback when the device does not answer."""
+    device = discover_device(cfg, participant_id, timeout_seconds, SPSEC_KEY_SELECTOR_ZERO_KEY)
+    if device is not None:
+        return session_key_for_device(device)
+    for selector in (SPSEC_KEY_SELECTOR_INTEGRATOR_KEY, SPSEC_KEY_SELECTOR_PROVISIONING_KEY):
+        device = discover_device(cfg, participant_id, timeout_seconds, selector)
+        if device is not None:
+            return selector
+    return SPSEC_KEY_SELECTOR_ZERO_KEY

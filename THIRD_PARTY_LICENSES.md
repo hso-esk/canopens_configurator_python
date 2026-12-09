@@ -16,7 +16,7 @@ BSD 3-Clause license.
 | **Repository** | https://github.com/wolfSSL/wolfssl |
 | **License** | GPLv3 (open source) OR Commercial |
 | **License text** | https://www.wolfssl.com/license/ |
-| **Used as** | Optional TLS backend (default build option) |
+| **Used as** | Optional crypto backend, needed only for ASCON-128 (default build option) |
 | **Included in repo** | ❌ No — optional git submodule, not initialized by default |
 
 ### License implications
@@ -32,3 +32,22 @@ If you build this project with wolfSSL and distribute the resulting binary:
 To initialize wolfSSL submodule:
 ```bash
 git submodule update --init external/wolfssl
+
+---
+
+## Mbed TLS
+
+| Field       | Value |
+|---|---|
+| **Version** | 4.1.0 (as initialized via submodule) |
+| **Repository** | https://github.com/Mbed-TLS/mbedtls |
+| **License** | Apache-2.0 OR GPL-2.0-or-later |
+| **Used as** | Alternative crypto backend (`SPSEC_CRYPTO_BACKEND=mbedtls`, no ASCON-128) |
+| **Included in repo** | ❌ No — optional git submodule, not initialized by default |
+
+To initialize and build it:
+```bash
+git submodule update --init external/mbedtls
+git -C external/mbedtls submodule update --init --recursive
+./build_deps.sh mbedtls
+```

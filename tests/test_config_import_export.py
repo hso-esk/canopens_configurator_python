@@ -27,10 +27,10 @@ from spsec_configurator.core.group_manager import GroupManager, GroupKeys
 def _sample_keys() -> GroupKeys:
     return GroupKeys(
         integrator_key=bytes(range(32)),
-        integrator_salt=bytes(range(8)),
+        integrator_salt=bytes(range(16)),
         integrator_key_id=0x11223344,
         seed_key=bytes(range(32, 64)),
-        seed_salt=bytes(range(8, 16)),
+        seed_salt=bytes(range(16, 32)),
         seed_key_id=0x55667788,
     )
 

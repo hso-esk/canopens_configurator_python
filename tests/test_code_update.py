@@ -9,8 +9,8 @@
 # included within the root folder of this work.
 #
 
-"""CONFIGURATOR_REQUIREMENTS.md §14.1: code update transport (90h-92h).
-Pins the 90h bit layout (SPsec302 §2.3.7.1) and upload guards (empty/oversize/no-capability).
+"""CONFIGURATOR_REQUIREMENTS.md §14.1: code update transport (D0h-D2h).
+Pins the D0h bit layout (extension; formerly 90h, SPsec302 v1.40 §2.3.7.1) and upload guards (empty/oversize/no-capability).
 """
 
 import unittest
@@ -100,11 +100,12 @@ class TestUploadGuards(unittest.TestCase):
         self.assertEqual(args[3], image)
 
     def test_chunk_size_aligned_with_participant_parser(self):
-        """MAX_SEG_DATA must be 32, not 48 - the WRSEG parser picks 32 either way,
-        so 48 would silently drop 16 bytes/segment and corrupt 92h uploads."""
+        """Segments carry the maximum data a 64-byte CAN FD frame allows next
+        to the 8-byte tag (SPsec302 v1.44 §6.3): both sides derive the segment
+        length from it, so it must be 56."""
         from spsec_configurator.core.configurator import MAX_SEG_DATA
 
-        self.assertEqual(MAX_SEG_DATA, 32)
+        self.assertEqual(MAX_SEG_DATA, 56)
 
 
     def test_write_failure_is_propagated(self):

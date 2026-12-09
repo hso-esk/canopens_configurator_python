@@ -31,7 +31,12 @@ def main(argv: "list[str] | None" = None) -> int:
     parser = argparse.ArgumentParser(
         description="SPsec Configurator GUI",
         formatter_class=argparse.RawDescriptionHelpFormatter,
-        epilog="""Example: python -m spsec_configurator.gui.main [--interface can0]""",
+        epilog="""
+Examples:
+  python -m spsec_configurator.gui.main
+  python -m spsec_configurator.gui.main --interface can0
+  python -m spsec_configurator.gui.main --keys-file /path/to/keys.txt
+        """,
     )
     
     parser.add_argument(
@@ -48,6 +53,12 @@ def main(argv: "list[str] | None" = None) -> int:
         "-c", "--config-file",
         default="groups_config.json",
         help="Path to configuration file (default: groups_config.json)",
+    )
+    parser.add_argument(
+        "--scale",
+        type=float,
+        default=None,
+        help="Size of the window and its text (default 1.25, or SPSEC_GUI_SCALE; 1 = small)",
     )
     parser.add_argument(
         "--debug",
@@ -73,7 +84,7 @@ def main(argv: "list[str] | None" = None) -> int:
     try:
         from .main_window import MainWindow
         
-        app = MainWindow()
+        app = MainWindow(ui_scale=args.scale)
         
         # Apply command-line settings
         settings = {

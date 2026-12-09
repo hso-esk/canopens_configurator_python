@@ -46,6 +46,9 @@ else
     echo "Warning: requirements.txt not found in ${SCRIPT_DIR}."
 fi
 
+# The package itself, editable: spsec_configurator importable, spsec-* commands on the PATH
+pip install -e .
+
 echo ""
 echo "====================================================================="
 echo "Setup complete!"

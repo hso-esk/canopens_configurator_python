@@ -12,6 +12,7 @@
 from __future__ import annotations
 
 import tkinter as tk
+from . import scale
 from ..core.keys import generate_key_id
 from tkinter import ttk, messagebox
 from typing import Optional, Callable, List
@@ -30,6 +31,7 @@ class OperationsPanel(ttk.Frame):
         on_batch_bootstrap: Optional[Callable[[List[int], dict], None]] = None,
         on_rekey_seed: Optional[Callable[[int, dict], None]] = None,
         on_provision_discovered: Optional[Callable[[List[int], dict], None]] = None,
+        on_batch_reset: Optional[Callable[[List[int]], None]] = None,
     ):
         super().__init__(parent)
         
@@ -39,6 +41,7 @@ class OperationsPanel(ttk.Frame):
         self.on_batch_bootstrap = on_batch_bootstrap
         self.on_rekey_seed = on_rekey_seed
         self.on_provision_discovered = on_provision_discovered
+        self.on_batch_reset = on_batch_reset
         
         self._create_widgets()
     
@@ -70,7 +73,7 @@ class OperationsPanel(ttk.Frame):
             parent,
             text="Bootstrap a device by provisioning cryptographic keys.\n"
                  "This establishes secure communication with the device.",
-            wraplength=500,
+            wraplength=scale.px(500),
         )
         desc.pack(anchor=tk.W, pady=(0, 15))
         
@@ -94,11 +97,11 @@ class OperationsPanel(ttk.Frame):
         
         ttk.Label(key_selector_row, text="Key to use for first session:").pack(side=tk.LEFT)
         
-        self.initial_key_selector_var = tk.StringVar(value="Zero (1)")
+        self.initial_key_selector_var = tk.StringVar(value=self.AUTO_KEY_TEXT)
         self.initial_key_selector_combo = ttk.Combobox(
             key_selector_row,
             textvariable=self.initial_key_selector_var,
-            values=["Zero (1)", "Provisioning (15)", "Integrator (14)"],
+            values=[self.AUTO_KEY_TEXT, "Zero (1)", "Provisioning (15)", "Integrator (14)"],
             state="readonly",
             width=20,
         )
@@ -107,7 +110,7 @@ class OperationsPanel(ttk.Frame):
         key_help = ttk.Label(
             initial_key_frame,
             text="Each subsequent key will be written in a new session using the previously written key",
-            font=("", 8),
+            font=scale.font(self, factor=0.9),
             foreground="gray",
         )
         key_help.pack(anchor=tk.W, pady=(5, 0))
@@ -174,7 +177,8 @@ class OperationsPanel(ttk.Frame):
         )
         self.bootstrap_btn.pack(side=tk.RIGHT)
 
-        # Seed key rotation is separate from bootstrapping on provisioned devices.
+        # Seed rotation on a provisioned device differs from bootstrap, which also writes the write-once
+        # Integrator key and fails with KEY_ALREADY_SET.
         self.rekey_seed_btn = ttk.Button(
             action_frame,
             text="Rekey Seed Key",
@@ -196,7 +200,7 @@ class OperationsPanel(ttk.Frame):
         key_row = ttk.Frame(frame)
         key_row.pack(fill=tk.X, pady=2)
         ttk.Label(key_row, text="Key (hex):", width=12).pack(side=tk.LEFT)
-        key_entry = ttk.Entry(key_row, width=70, font=("TkFixedFont", 9))
+        key_entry = ttk.Entry(key_row, width=70, font=scale.mono(self))
         key_entry.pack(side=tk.LEFT, padx=(5, 0))
         self.key_entries[f"{prefix}_key"] = key_entry
         
@@ -204,7 +208,7 @@ class OperationsPanel(ttk.Frame):
         salt_row = ttk.Frame(frame)
         salt_row.pack(fill=tk.X, pady=2)
         ttk.Label(salt_row, text="Salt (hex):", width=12).pack(side=tk.LEFT)
-        salt_entry = ttk.Entry(salt_row, width=40, font=("TkFixedFont", 9))
+        salt_entry = ttk.Entry(salt_row, width=40, font=scale.mono(self))
         salt_entry.pack(side=tk.LEFT, padx=(5, 0))
         self.key_entries[f"{prefix}_salt"] = salt_entry
         
@@ -237,6 +241,11 @@ class OperationsPanel(ttk.Frame):
             elif name.endswith("_key_id"):
                 entry.insert(0, str(generate_key_id()))
     
+    AUTO_KEY_TEXT = "Auto (installed keys)"
+
+    def _auto_key_selected(self) -> bool:
+        return self.initial_key_selector_var.get() == self.AUTO_KEY_TEXT
+
     def _on_bootstrap_click(self) -> None:
         """Handle bootstrap button click"""
         try:
@@ -247,7 +256,9 @@ class OperationsPanel(ttk.Frame):
         
         # Get initial key selector
         initial_key_text = self.initial_key_selector_var.get()
-        if "1)" in initial_key_text or "Zero" in initial_key_text:
+        if self._auto_key_selected():
+            initial_key_selector = None  # decided from the installed Key IDs
+        elif "1)" in initial_key_text or "Zero" in initial_key_text:
             initial_key_selector = 1
         elif "15" in initial_key_text or "Provisioning" in initial_key_text:
             initial_key_selector = 15
@@ -268,12 +279,14 @@ class OperationsPanel(ttk.Frame):
             except ValueError as e:
                 messagebox.showerror("Invalid Keys", str(e))
                 return
+            if source == "generate":
+                keys["generated"] = True  # the GUI saves them before writing
         
-        # Add initial key selector to keys dict
-        if keys is not None:
+        # Add initial key selector to keys dict (absent: auto)
+        if keys is None:
+            keys = {}
+        if initial_key_selector is not None:
             keys["initial_key_selector"] = initial_key_selector
-        else:
-            keys = {"initial_key_selector": initial_key_selector}
         
         if self.on_bootstrap:
             self.on_bootstrap(pid, keys)
@@ -291,22 +304,34 @@ class OperationsPanel(ttk.Frame):
         if source == "file":
             keys = {}
         else:
+            # Only the Seed set is written. A generated Integrator Key is not
+            # the installed one, so then the session key comes from the keys file.
             try:
-                keys = self._get_keys_from_entries()
+                keys = self._get_keys_from_entries(["seed"] if source == "generate" else None)
             except ValueError as e:
                 messagebox.showerror("Invalid Keys", str(e))
                 return
+            if source == "generate":
+                keys["generated"] = True
 
         if self.on_rekey_seed:
             self.on_rekey_seed(pid, keys)
     
-    def _get_keys_from_entries(self) -> dict:
-        """Get and validate keys from entry fields"""
+    def _get_keys_from_entries(self, prefixes: Optional[List[str]] = None) -> dict:
+        """Get and validate keys from entry fields (prefixes: the key sets to
+        take; default: the ones the initial session key needs)"""
         result = {}
         
         # Determine which keys are needed based on initial key selector
         initial_key_text = self.initial_key_selector_var.get()
-        if "1)" in initial_key_text or "Zero" in initial_key_text:
+        if prefixes is not None:
+            prefixes = list(prefixes)
+        elif self._auto_key_selected():
+            # Which keys are written depends on the installed ones: take every
+            # key set the user filled in.
+            prefixes = [p for p in ("provisioning", "integrator", "seed")
+                        if self.key_entries[f"{p}_key"].get().strip()]
+        elif "1)" in initial_key_text or "Zero" in initial_key_text:
             prefixes = ["provisioning", "integrator", "seed"]
         elif "15" in initial_key_text or "Provisioning" in initial_key_text:
             prefixes = ["integrator", "seed"]
@@ -345,16 +370,16 @@ class OperationsPanel(ttk.Frame):
         warning_label = ttk.Label(
             warning_frame,
             text="⚠ WARNING",
-            font=("TkDefaultFont", 12, "bold"),
+            font=scale.font(self, "bold", 1.25),
             foreground="red",
         )
         warning_label.pack(anchor=tk.W)
         
         warning_text = ttk.Label(
             warning_frame,
-            text="Factory reset will delete ALL cryptographic keys from the device.\n"
-                 "The device will need to be re-bootstrapped to use secure communication.",
-            wraplength=500,
+            text="Factory reset (Reset to Default, 7Fh) erases the Integrator and Seed keys and the configuration\n"
+                 "at the next start; the Provisioning key stays. Bootstrap the device again afterwards.",
+            wraplength=scale.px(500),
             foreground="red",
         )
         warning_text.pack(anchor=tk.W)
@@ -377,7 +402,7 @@ class OperationsPanel(ttk.Frame):
         self.reset_confirm_var = tk.BooleanVar(value=False)
         confirm_check = ttk.Checkbutton(
             confirm_frame,
-            text="I understand this will delete all keys and cannot be undone",
+            text="I understand this erases the Integrator and Seed keys and cannot be undone",
             variable=self.reset_confirm_var,
             command=self._on_reset_confirm_change,
         )
@@ -414,7 +439,7 @@ class OperationsPanel(ttk.Frame):
         if not messagebox.askyesno(
             "Confirm Factory Reset",
             f"Are you sure you want to factory reset device PID {pid}?\n\n"
-            "This will delete ALL cryptographic keys.",
+            "This erases the Integrator and Seed keys and the configuration (the Provisioning key stays).",
         ):
             return
         
@@ -431,7 +456,7 @@ class OperationsPanel(ttk.Frame):
         desc = ttk.Label(
             parent,
             text="Perform operations on multiple devices at once.",
-            wraplength=500,
+            wraplength=scale.px(500),
         )
         desc.pack(anchor=tk.W, pady=(0, 15))
         
@@ -519,6 +544,17 @@ class OperationsPanel(ttk.Frame):
         )
         self.batch_btn.pack(side=tk.RIGHT)
     
+    @staticmethod
+    def _random_key_sets(prefixes: List[str]) -> dict:
+        """New random key sets; "generated" asks the GUI to save them before
+        they are written, since the devices can only be managed with them."""
+        keys: dict = {"generated": True}
+        for prefix in prefixes:
+            keys[f"{prefix}_key"] = secrets.token_bytes(32)
+            keys[f"{prefix}_salt"] = secrets.token_bytes(16)
+            keys[f"{prefix}_key_id"] = generate_key_id()
+        return keys
+
     def _parse_pid_list(self, text: str) -> List[int]:
         """Parse PID list from text (e.g., '1,2,3' or '1-10')"""
         pids = []
@@ -563,17 +599,9 @@ class OperationsPanel(ttk.Frame):
         if operation == "bootstrap":
             key_source = self.batch_key_source_var.get()
             if key_source == "generate":
-                keys = {
-                    "provisioning_key": secrets.token_bytes(32),
-                    "provisioning_salt": secrets.token_bytes(16),
-                    "provisioning_key_id": generate_key_id(),
-                    "integrator_key": secrets.token_bytes(32),
-                    "integrator_salt": secrets.token_bytes(16),
-                    "integrator_key_id": generate_key_id(),
-                    "seed_key": secrets.token_bytes(32),
-                    "seed_salt": secrets.token_bytes(16),
-                    "seed_key_id": generate_key_id(),
-                }
+                # Bootstrap opens the session on the Provisioning Key of the
+                # keys file and writes the Integrator and Seed sets.
+                keys = self._random_key_sets(["integrator", "seed"])
             else:
                 keys = None
             
@@ -582,14 +610,11 @@ class OperationsPanel(ttk.Frame):
 
         elif operation == "provision_discovered":
             source = self.batch_key_source_var.get()
-            if source == "file":
-                keys = {}
+            if source == "generate":
+                # The ladder runs from the Device Claim Token: all three sets.
+                keys = self._random_key_sets(["provisioning", "integrator", "seed"])
             else:
-                try:
-                    keys = self._get_keys_from_entries()
-                except ValueError as e:
-                    messagebox.showerror("Invalid Keys", str(e))
-                    return
+                keys = {}
             if self.on_provision_discovered:
                 self.on_provision_discovered(pids, keys)
         
@@ -599,14 +624,14 @@ class OperationsPanel(ttk.Frame):
                 "Confirm Batch Reset",
                 f"Are you sure you want to factory reset {len(pids)} device(s)?\n\n"
                 f"PIDs: {', '.join(map(str, pids[:10]))}{'...' if len(pids) > 10 else ''}\n\n"
-                "This will delete ALL cryptographic keys from these devices.",
+                "This erases the Integrator and Seed keys and the configuration of these devices (the Provisioning key stays).",
             ):
                 return
             
-            # Reset each device
-            for pid in pids:
-                if self.on_factory_reset:
-                    self.on_factory_reset(pid)
+            # One operation for all of them: one reset per PID would find the
+            # first one still running and stop at "Busy".
+            if self.on_batch_reset:
+                self.on_batch_reset(pids)
     
     def set_target_pid(self, pid: int) -> None:
         """Set target PID in bootstrap and reset tabs"""

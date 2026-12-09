@@ -424,13 +424,18 @@ class SecureKeyStore:
             log_debug("secure_keys", "Exporting %d keys from profile '%s'", 
                      len(profile.keys), profile.name)
             
-            with open(plain_file, "w") as f:
+            # Created 0o600 from the start (no world-readable window); fchmod also
+            # tightens a file that already existed (--force).
+            fd = os.open(plain_file, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            try:
+                os.fchmod(fd, 0o600)
+            except Exception:
+                os.close(fd)
+                raise
+            with os.fdopen(fd, "w") as f:
                 for entry in profile.keys.values():
                     hex_value = entry.value.hex()
                     f.write(f"{entry.name}:{hex_value}\n")
-
-            # Set file permissions to owner read/write only (0o600)
-            os.chmod(plain_file, 0o600)
 
             for entry in profile.keys.values():
                 log_debug("secure_keys", "Exported key: %s (%d bytes)",
