@@ -19,6 +19,7 @@ from unittest.mock import patch
 from spsec_configurator.core.code_update import (
     MAX_IMAGE_BYTES,
     CodeUpdateCapabilities,
+    FlmStatus,
     SPSEC_REG_CODE_UPDATE_CAPABILITIES,
     SPSEC_REG_CODE_UPDATE_FILE,
     SPSEC_REG_PUBLIC_AUTH_KEY,
@@ -51,6 +52,42 @@ class TestCapabilityDecoding(unittest.TestCase):
     def test_raw_is_little_endian(self):
         caps = CodeUpdateCapabilities.from_bytes(bytes([0x01, 0x00, 0x00, 0xA5]))
         self.assertEqual(caps.raw, 0xA5000001)
+
+
+class TestFlmExtension(unittest.TestCase):
+    """D0h bit 1 and the D3h FLM status record."""
+
+    def test_flm_bit(self):
+        self.assertTrue(CodeUpdateCapabilities.from_bytes((0x3).to_bytes(4, "little")).flm_suit)
+        self.assertFalse(CodeUpdateCapabilities.from_bytes((0x1).to_bytes(4, "little")).flm_suit)
+
+    def test_status_record(self):
+        rec = bytes([1, 2, 0, 0]) + (5).to_bytes(4, "little") + (6).to_bytes(4, "little") \
+            + (-10).to_bytes(2, "little", signed=True) + bytes(6)
+        st = FlmStatus.from_bytes(rec)
+        self.assertTrue(st.available)
+        self.assertEqual((st.state_name, st.installed_version, st.staged_version, st.last_result),
+                         ("staged", 5, 6, -10))
+
+    def test_status_ab_trial(self):
+        rec = bytes([1, 5, 0, 0x80 | 0x01 | 0x02 | (2 << 2)]) + (3).to_bytes(4, "little") \
+            + (4).to_bytes(4, "little") + bytes(8)
+        st = FlmStatus.from_bytes(rec)
+        self.assertEqual((st.state_name, st.ab, st.slot, st.trial, st.trial_boots, st.installed_version,
+                          st.staged_version), ("trial", True, 1, True, 2, 3, 4))
+        copy = FlmStatus.from_bytes(bytes([1, 4, 0, 0]) + bytes(16))
+        self.assertEqual((copy.ab, copy.slot, copy.trial), (False, 0, False))
+
+    def test_status_without_flm(self):
+        self.assertFalse(FlmStatus.from_bytes(bytes(20)).available)
+
+    def test_max_bytes_none_defers_to_participant(self):
+        big = b"\x00" * (MAX_IMAGE_BYTES + 1)
+        with patch("spsec_configurator.core.code_update.configurator_write_register",
+                   return_value=0) as w:
+            ret = upload_code_update_file(None, 120, big, check_capability=False, max_bytes=None)
+        self.assertEqual(ret, 0)
+        w.assert_called_once()
 
 
 class TestUploadGuards(unittest.TestCase):
